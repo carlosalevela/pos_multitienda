@@ -817,6 +817,11 @@ class EnviarFormatoDiarioWhatsAppView(APIView):
         fecha     = sesion.fecha_cierre.strftime("%Y-%m-%d") if sesion.fecha_cierre else sesion.fecha_apertura.strftime("%Y-%m-%d")
         filename  = f"REGISTRO_{sesion.id}_{fecha}_{sesion.tienda.nombre.replace(' ', '_')}.pdf"
 
+        import logging
+        log = logging.getLogger(__name__)
+        log.warning("[FormatoDiario] pdf_bytes=%d sesion=%s empresa=%s tienda=%s",
+                    len(pdf_bytes), sesion.id, sesion.tienda.empresa_id, sesion.tienda_id)
+
         from configuracion.whatsapp_service import enviar_foto_registro_diario
 
         resultado = enviar_foto_registro_diario(
@@ -827,6 +832,8 @@ class EnviarFormatoDiarioWhatsAppView(APIView):
             tienda_nombre=sesion.tienda.nombre,
             fecha=fecha,
         )
+
+        log.warning("[FormatoDiario] resultado=%s", resultado)
 
         return Response({
             "success":  resultado["enviados"] > 0,

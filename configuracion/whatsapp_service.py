@@ -207,11 +207,12 @@ def enviar_cierre_turno_v3(empresa_id: int, tienda_id: int, datos: dict):
     body_params = _construir_parametros_v3(datos)
 
     def _enviar_todos():
+        logger.warning("WA v3: enviando a %d destinatarios params=%s", len(destinatarios), body_params)
         for d in destinatarios:
             _enviar_template(cfg.token, cfg.phone_number_id, d.numero,
                              [], body_params, template_name=_TEMPLATE_V3)
 
-    threading.Thread(target=_enviar_todos, daemon=True).start()
+    threading.Thread(target=_enviar_todos, daemon=False).start()
 
 
 def _enviar_template(token: str, phone_number_id: str, numero: str,
@@ -244,10 +245,8 @@ def _enviar_template(token: str, phone_number_id: str, numero: str,
     }
     try:
         r = requests.post(url, json=payload, headers=headers, timeout=10)
-        if not r.ok:
-            logger.error("WhatsApp error %s a %s: %s", r.status_code, numero, r.text)
+        logger.warning("WA [%s] -> %s: %s %s", template_name, numero, r.status_code, r.text[:200])
         r.raise_for_status()
-        logger.info("WhatsApp template enviado a %s", numero)
     except Exception as exc:
         logger.error("Error enviando WhatsApp a %s: %s", numero, exc)
 
@@ -298,6 +297,39 @@ def _subir_pdf(token: str, phone_number_id: str, pdf_bytes: bytes, filename: str
         files={
             "file":              (filename, pdf_bytes, "application/pdf"),
             "type":              (None, "application/pdf"),
+            "messaging_product": (None, "whatsapp"),
+        },
+        timeout=30,
+    )
+    r.raise_for_status()
+    return r.json()["id"]
+
+
+def _pdf_a_jpg(pdf_bytes: bytes, dpi: int = 150) -> bytes:
+    """Renderiza la primera página del PDF como JPEG."""
+    import io
+    import pypdfium2 as pdfium
+    doc  = pdfium.PdfDocument(pdf_bytes)
+    page = doc[0]
+    bmp  = page.render(scale=dpi / 72)
+    img  = bmp.to_pil()
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def _subir_imagen(token: str, phone_number_id: str, img_bytes: bytes, filename: str) -> str:
+    """Sube una imagen JPEG a la API de Meta y devuelve el media_id."""
+    url      = _MEDIA_URL.format(phone_number_id=phone_number_id)
+    img_name = filename.replace(".pdf", ".jpg")
+    r = requests.post(
+        url,
+        headers={"Authorization": f"Bearer {token}"},
+        files={
+            "file":              (img_name, img_bytes, "image/jpeg"),
+            "type":              (None, "image/jpeg"),
             "messaging_product": (None, "whatsapp"),
         },
         timeout=30,
@@ -494,8 +526,9 @@ def enviar_foto_registro_diario(empresa_id: int, tienda_id: int,
 
     try:
         media_id = _subir_pdf(cfg.token, cfg.phone_number_id, pdf_bytes, filename)
+        logger.warning("[FormatoDiario] PDF subido OK media_id=%s bytes=%d", media_id, len(pdf_bytes))
     except Exception as exc:
-        logger.error("WA: error subiendo formato diario: %s", exc)
+        logger.error("[FormatoDiario] error subiendo PDF: %s", exc)
         return {"enviados": 0, "errores": [f"Error subiendo PDF: {exc}"]}
 
     # Convertir fecha YYYY-MM-DD → DD/MM/YYYY si es necesario
@@ -537,13 +570,13 @@ def enviar_foto_registro_diario(empresa_id: int, tienda_id: int,
         }
         try:
             r = requests.post(url, json=payload, headers=headers, timeout=10)
+            logger.warning("[FormatoDiario] Meta resp %s a %s: %s", r.status_code, d.numero, r.text[:300])
             if not r.ok:
-                logger.error("WA foto_registro error %s a %s: %s", r.status_code, d.numero, r.text)
-                errores.append(f"{d.numero}: {r.text[:80]}")
+                errores.append(f"{d.numero}: {r.text[:120]}")
             else:
-                logger.info("WA foto_registro_diario enviado a %s", d.numero)
                 enviados += 1
         except Exception as exc:
+            logger.error("[FormatoDiario] excepcion enviando a %s: %s", d.numero, exc)
             errores.append(f"{d.numero}: {exc}")
 
     return {"enviados": enviados, "errores": errores}
@@ -709,8 +742,9 @@ def enviar_registro_movimiento_diario(empresa_id: int, tienda_id: int, datos: di
     body_params = _construir_parametros_registro(datos)
 
     def _enviar_todos():
+        logger.warning("WA registro: enviando a %d destinatarios", len(destinatarios))
         for d in destinatarios:
             _enviar_template(cfg.token, cfg.phone_number_id, d.numero,
                              [], body_params, template_name=_TEMPLATE_REGISTRO)
 
-    threading.Thread(target=_enviar_todos, daemon=True).start()
+    threading.Thread(target=_enviar_todos, daemon=False).start()

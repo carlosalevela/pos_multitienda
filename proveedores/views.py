@@ -11,7 +11,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from core.permissions import EsAdmin, EsAdminOSupervisor, es_superadmin, get_empresa, scope_qs
+from core.permissions import EsAdmin, EsAdminOSupervisor, es_superadmin, get_empresa, scope_qs, ajenos_a_empresa
 from .models import Proveedor, Compra, DistribucionDetalle
 from .serializers import ProveedorSerializer, ProveedorSimpleSerializer, CompraSerializer
 from productos.models import Inventario, MovimientoInventario, Producto, generar_codigo_barras_interno
@@ -176,6 +176,23 @@ class RecibirCompraView(APIView):
                 {"error": "No se puede recibir una compra cancelada."},
                 status=400)
 
+        # Una orden que mezcla empresas no se recibe: dejaría productos de
+        # una empresa en el inventario de otra.
+        detalles_compra = list(compra.detalles.select_related("producto")
+                               .prefetch_related("distribuciones__tienda"))
+        ajenos = ajenos_a_empresa(
+            compra.proveedor.empresa_id,
+            tienda=[compra.tienda] + [dist.tienda for d in detalles_compra
+                                      for dist in d.distribuciones.all()],
+            producto=[d.producto for d in detalles_compra],
+        )
+        if ajenos:
+            return Response(
+                {"error": "Esta orden mezcla empresas: "
+                          f"{', '.join(ajenos)} no es de la empresa del proveedor. "
+                          "Corrígela antes de recibirla."},
+                status=400)
+
         # precios:        {str(detalleId): precioVenta}
         # precios_mayoreo:{str(detalleId): precioMayoreo}
         precios_venta   = request.data.get('precios', {})
@@ -326,7 +343,7 @@ class RecibirCompraView(APIView):
                 tienda      = tienda_gasto,
                 empleado    = empleado_obj,
                 sesion_caja = sesion_gasto,
-                categoria   = 'proveedor',
+                categoria   = 'Proveedor',
                 descripcion = (f'Recepción {compra.numero_orden} — '
                                f'{compra.proveedor.nombre}'),
                 monto       = compra.total,

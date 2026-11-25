@@ -61,6 +61,11 @@ class MovimientoCaja(models.Model):
     cuenta_bancaria = models.ForeignKey(
                     "configuracion.CuentaBancaria", on_delete=models.SET_NULL,
                     null=True, blank=True, related_name="movimientos")
+    grupo_pago  = models.CharField(
+                    max_length=36, null=True, blank=True, db_index=True,
+                    help_text="Agrupa las filas de un mismo pago mixto. "
+                              "Null en los movimientos anteriores a esta "
+                              "funcionalidad.")
     created_at  = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -69,3 +74,21 @@ class MovimientoCaja(models.Model):
     class Meta:
         db_table = "movimientos_caja"
         ordering = ["-created_at"]
+
+
+def contar_pagos(qs):
+    """
+    Cuenta pagos del cliente, no filas de MovimientoCaja.
+
+    Un abono mixto se guarda como varias filas que comparten grupo_pago
+    (una por metodo de pago), pero para el cajero y para el cliente fue
+    UN solo pago. Sin esto, abonar $3.000 en efectivo y $7.000 por Nequi
+    se reportaba como 2 abonos.
+
+    Los movimientos anteriores a esta funcionalidad tienen grupo_pago
+    nulo y cuentan uno por uno, como siempre.
+    """
+    sueltos = qs.filter(grupo_pago__isnull=True).count()
+    grupos  = (qs.filter(grupo_pago__isnull=False)
+                 .values("grupo_pago").distinct().count())
+    return sueltos + grupos

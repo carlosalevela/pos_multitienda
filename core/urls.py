@@ -18,4 +18,5 @@ urlpatterns = [
     path("api/config/",       include("configuracion.urls")),
     path("api/documentos/",   include("documentos.urls")),
     path("api/bonos/",        include("bonos.urls")),
+    path("api/nomina/",       include("nomina.urls")),
 ] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

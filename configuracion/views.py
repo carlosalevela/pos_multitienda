@@ -12,6 +12,7 @@ from core.permissions import es_superadmin, get_empresa
 from tiendas.models import Tienda
 
 from .models import ConfigTienda, ConfigImpresion, CuentaBancaria, METODOS_PAGO_DEFAULT
+from .resumen_cuentas import resumen_cuentas
 from .serializers import (ConfigTiendaSerializer, ConfigImpresionSerializer,
                            CuentaBancariaSerializer)
 
@@ -230,6 +231,10 @@ class ResumenCuentasView(APIView):
             return err
 
         sesion_id = request.query_params.get("sesion_id")
+        sesion = None
+        if sesion_id:
+            from caja.models import SesionCaja
+            sesion = SesionCaja.objects.filter(pk=sesion_id).first()
 
         cuentas = CuentaBancaria.objects.filter(
             empresa=tienda.empresa,
@@ -237,66 +242,7 @@ class ResumenCuentasView(APIView):
             models.Q(tienda=tienda) | models.Q(tienda__isnull=True)
         )
 
-        # ── Ventas por cuenta ──────────────────────────────────
-        base_ventas = Venta.objects.filter(
-            tienda=tienda, estado="completada",
-            cuenta_destino__isnull=False,
-        )
-
-        sesion_totals = {}
-        if sesion_id:
-            for row in (base_ventas
-                        .filter(sesion_caja_id=sesion_id)
-                        .values("cuenta_destino_id")
-                        .annotate(t=Sum("total"))):
-                sesion_totals[row["cuenta_destino_id"]] = float(row["t"] or 0)
-
-        acum_totals = {}
-        for row in (base_ventas
-                    .values("cuenta_destino_id")
-                    .annotate(t=Sum("total"))):
-            acum_totals[row["cuenta_destino_id"]] = float(row["t"] or 0)
-
-        # ── Abonos separados no-efectivo por cuenta ────────────
-        base_abonos = MovimientoCaja.objects.filter(
-            sesion__tienda=tienda,
-            tipo="abono_separado",
-            cuenta_bancaria__isnull=False,
-            metodo_pago__in=["tarjeta", "transferencia"],
-        )
-
-        if sesion_id:
-            for row in (base_abonos
-                        .filter(sesion_id=sesion_id)
-                        .values("cuenta_bancaria_id")
-                        .annotate(t=Sum("monto"))):
-                cid = row["cuenta_bancaria_id"]
-                sesion_totals[cid] = sesion_totals.get(cid, 0) + float(row["t"] or 0)
-
-        for row in (base_abonos
-                    .values("cuenta_bancaria_id")
-                    .annotate(t=Sum("monto"))):
-            cid = row["cuenta_bancaria_id"]
-            acum_totals[cid] = acum_totals.get(cid, 0) + float(row["t"] or 0)
-
-        # ── Resultado ──────────────────────────────────────────
-        result = []
-        for c in cuentas:
-            sesion_t = sesion_totals.get(c.id, 0)
-            acum_t   = acum_totals.get(c.id, 0)
-            if sesion_t == 0 and acum_t == 0:
-                continue
-            result.append({
-                "id":              c.id,
-                "nombre":          c.nombre,
-                "tipo":            c.tipo,
-                "tipo_display":    c.get_tipo_display(),
-                "numero":          c.numero,
-                "sesion_total":    sesion_t,
-                "total_acumulado": acum_t,
-            })
-
-        return Response(result)
+        return Response(resumen_cuentas(tienda, cuentas, sesion=sesion))
 
 
 # ── Versión de la app (auto-update) ──────────────────────────
@@ -304,9 +250,9 @@ class AppVersionView(APIView):
     permission_classes = [AllowAny]
 
     # Actualiza estos valores al publicar una nueva versión
-    LATEST_VERSION = "1.5.8"
-    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.5.8/POS_Multitienda_Setup.exe"
-    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.5.8/app-release.apk"
+    LATEST_VERSION = "1.5.9"
+    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.5.9/POS_Multitienda_Setup.exe"
+    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.5.9/app-release.apk"
 
     def get(self, request):
         client_version = request.query_params.get('v', 'desconocida')

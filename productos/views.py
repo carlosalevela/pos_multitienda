@@ -12,7 +12,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from configuracion.models import ConfigTienda
-from core.permissions import EsAdmin, EsAdminOSupervisor, EsAdminSupervisorOCajero, es_superadmin, get_empresa, scope_qs
+from core.permissions import EsAdmin, EsAdminOSupervisor, EsAdminSupervisorOCajero, ajenos_a_empresa, es_superadmin, get_empresa, scope_qs
 from empresas.models import Empresa
 from tiendas.models import Tienda
 from ventas.models import DetalleVenta
@@ -373,10 +373,15 @@ class InventarioListView(generics.ListAPIView):
         q          = self.request.query_params.get("q")
         precio_min = self.request.query_params.get("precio_min")
         precio_max = self.request.query_params.get("precio_max")
+        # ?producto=<id> → el stock de un producto en cada tienda (para
+        # preguntar de qué tienda ver el kardex).
+        producto   = self.request.query_params.get("producto")
 
         if activo == "true":    qs = qs.filter(producto__activo=True)
         elif activo == "false": qs = qs.filter(producto__activo=False)
         if tienda_id:  qs = qs.filter(tienda_id=tienda_id)
+        if producto and producto.isdigit():
+            qs = qs.filter(producto_id=producto)
         if categoria:  qs = qs.filter(producto__categoria_id=categoria)
         if q:          qs = qs.filter(
             Q(producto__nombre__icontains=q) |
@@ -398,6 +403,22 @@ class InventarioListView(generics.ListAPIView):
 
 
 # ── Ajuste de inventario ──────────────────────────────────
+def _error_unidades_enteras(producto, cantidad):
+    """Los productos que se manejan por unidad no se parten: 2,5 aretes no
+    existen y dejarían un stock que ninguna venta puede llevar a cero.
+    Si algún día hay productos por peso o por metro (otra unidad_medida),
+    esos sí aceptan decimales."""
+    if (producto.unidad_medida or "unidad") == "unidad" and cantidad != int(cantidad):
+        return "Solo unidades enteras: este producto se maneja por unidad."
+    return None
+
+
+def _unidades(n):
+    """Decimal('24.00') → '24 unidades'; Decimal('1') → '1 unidad'."""
+    v = int(n) if n == int(n) else float(n)
+    return f"{v} unidad" if v == 1 else f"{v} unidades"
+
+
 class AjustarInventarioView(APIView):
     permission_classes = [EsAdminOSupervisor]
 
@@ -405,7 +426,11 @@ class AjustarInventarioView(APIView):
     def post(self, request, producto_id, tienda_id):
         serializer = AjusteInventarioSerializer(data=request.data)
         if not serializer.is_valid():
-            return Response(serializer.errors, status=400)
+            # Un solo mensaje legible: "La cantidad debe ser mayor a cero."
+            msgs = [str(m) for v in serializer.errors.values()
+                    for m in (v if isinstance(v, list) else [v])]
+            return Response({"error": " ".join(msgs) or "Datos inválidos."},
+                            status=400)
 
         try:
             filtro = {"producto_id": producto_id, "tienda_id": tienda_id}
@@ -420,19 +445,30 @@ class AjustarInventarioView(APIView):
         cantidad    = serializer.validated_data["cantidad"]
         observacion = serializer.validated_data.get("observacion", "")
 
+        error = _error_unidades_enteras(inv.producto, cantidad)
+        if error:
+            return Response({"error": error}, status=400)
+
         if tipo == "entrada":
             inv.stock_actual += cantidad
         elif tipo == "salida":
             if inv.stock_actual < cantidad:
                 return Response(
-                    {"error": "Stock insuficiente."}, status=400)
+                    {"error": f"Solo hay {_unidades(inv.stock_actual)} en esta tienda."},
+                    status=400)
             inv.stock_actual -= cantidad
         elif tipo == "ajuste":
+            if inv.stock_actual == cantidad:
+                return Response(
+                    {"error": f"El stock ya está en {_unidades(cantidad)}: no hay nada que ajustar."},
+                    status=400)
             inv.stock_actual = cantidad
         elif tipo == "averia":
             if inv.stock_actual < cantidad:
                 return Response(
-                    {"error": "Stock insuficiente para registrar avería."}, status=400)
+                    {"error": f"Solo hay {_unidades(inv.stock_actual)} en esta tienda "
+                              f"para pasar a averías."},
+                    status=400)
             inv.stock_actual  -= cantidad
             inv.stock_averias += cantidad
 
@@ -516,6 +552,28 @@ class TopProductosView(APIView):
 
 
 # ── Importar productos desde Excel (batch) ────────────────
+_ETIQUETAS_IMPORT = {
+    "nombre":         "Nombre",
+    "precio_venta":   "Precio de venta",
+    "precio_compra":  "Precio de compra",
+    "precio_mayoreo": "Precio mayorista",
+    "stock_actual":   "Stock",
+    "stock_minimo":   "Stock mínimo",
+    "stock_maximo":   "Stock máximo",
+    "codigo_barras":  "Código de barras",
+}
+
+
+def _error_legible(errores):
+    """{'precio_venta': ['No puede ser negativo.']} → 'Precio de venta: no puede ser negativo.'"""
+    partes = []
+    for campo, msgs in errores.items():
+        etiqueta = _ETIQUETAS_IMPORT.get(campo, campo)
+        texto = " ".join(str(m) for m in (msgs if isinstance(msgs, list) else [msgs]))
+        partes.append(f"{etiqueta}: {texto[:1].lower()}{texto[1:]}")
+    return " · ".join(partes)
+
+
 class ImportarProductosView(APIView):
     permission_classes = [EsAdminOSupervisor]
 
@@ -677,7 +735,7 @@ class ImportarProductosView(APIView):
                     "fila":    fila,
                     "nombre":  item.get("nombre", "(vacío)"),
                     "success": False,
-                    "error":   str(ser.errors),
+                    "error":   _error_legible(ser.errors),
                 })
                 continue
 
@@ -875,9 +933,9 @@ class RecuperarAveriaView(APIView):
                 status=status.HTTP_400_BAD_REQUEST)
         try:
             cantidad = Decimal(str(cantidad))
-            if cantidad <= 0:
+            if not cantidad.is_finite() or cantidad <= 0:
                 raise ValueError()
-        except (TypeError, ValueError):
+        except Exception:  # "abc" lanza InvalidOperation, no ValueError
             return Response(
                 {"error": "Cantidad inválida."}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -892,10 +950,13 @@ class RecuperarAveriaView(APIView):
                 {"error": "Producto no encontrado en esta tienda."},
                 status=status.HTTP_404_NOT_FOUND)
 
+        error = _error_unidades_enteras(inv.producto, cantidad)
+        if error:
+            return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
+
         if cantidad > inv.stock_averias:
             return Response(
-                {"error": f"Stock en averías insuficiente. "
-                          f"Disponible: {inv.stock_averias}."},
+                {"error": f"Solo hay {_unidades(max(inv.stock_averias, 0))} en averías."},
                 status=status.HTTP_400_BAD_REQUEST)
 
         inv.stock_averias -= cantidad
@@ -951,6 +1012,25 @@ class ExportarInventarioView(APIView):
         tienda_id = request.query_params.get("tienda_id")
         alerta    = request.query_params.get("alerta")
         activo    = request.query_params.get("activo", "true")
+        categoria_id = request.query_params.get("categoria")
+        if categoria_id and not categoria_id.isdigit():
+            return Response({"error": "Categoría inválida."},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        # ?hojas=averias,danos,ajustes → hojas extra además de Inventario,
+        # que siempre va. Sin el parámetro salen todas, como antes.
+        HOJAS_EXTRA = {"averias", "danos", "ajustes"}
+        hojas_param = request.query_params.get("hojas")
+        if hojas_param is None:
+            hojas = set(HOJAS_EXTRA)
+        else:
+            hojas = {h.strip() for h in hojas_param.split(",") if h.strip()}
+            hojas.discard("inventario")
+            invalidas = hojas - HOJAS_EXTRA
+            if invalidas:
+                return Response(
+                    {"error": f"Hoja desconocida: {', '.join(sorted(invalidas))}."},
+                    status=status.HTTP_400_BAD_REQUEST)
 
         if activo == "true":
             qs = qs.filter(producto__activo=True)
@@ -958,6 +1038,51 @@ class ExportarInventarioView(APIView):
             qs = qs.filter(producto__activo=False)
         if tienda_id:
             qs = qs.filter(tienda_id=tienda_id)
+        if categoria_id:
+            qs = qs.filter(producto__categoria_id=categoria_id)
+
+        def _movs(**filtro):
+            """Movimientos de las hojas de historial y ajustes, con los
+            mismos filtros de tienda, empresa y categoría."""
+            m = MovimientoInventario.objects.filter(**filtro).select_related(
+                "producto", "tienda", "empleado")
+            if not es_superadmin(request):
+                m = m.filter(tienda__empresa=get_empresa(request))
+            if tienda_id:
+                m = m.filter(tienda_id=tienda_id)
+            if categoria_id:
+                m = m.filter(producto__categoria_id=categoria_id)
+            return m
+
+        # ?conteo=1 → cuántos productos entrarían en el Excel con cada
+        # opción, con los mismos filtros. La hoja de exportar del celular
+        # lo muestra antes de descargar, así el número coincide siempre.
+        if request.query_params.get("conteo") in ("1", "true"):
+            valor = Sum(F("stock_actual") * F("producto__precio_venta"))
+            grupos = {
+                "todos":   qs,
+                "bajo":    qs.filter(stock_actual__lte=F("stock_minimo"),
+                                     stock_actual__gt=0),
+                "agotado": qs.filter(stock_actual__lte=0),
+            }
+            datos = {
+                k: {
+                    "productos": g.count(),
+                    "valor":     float(g.aggregate(v=valor)["v"] or 0),
+                    # la hoja Averías sale de estos mismos productos
+                    "averias":   g.filter(stock_averias__gt=0).count(),
+                }
+                for k, g in grupos.items()
+            }
+            # Registros de cada hoja extra (las de movimientos solo salen
+            # si tienen algo; el Excel toma como máximo 500).
+            datos["hojas"] = {
+                "danos":   min(_movs(tipo="dano").count(), 500),
+                "ajustes": min(_movs(referencia_tipo__in=[
+                    "manual", "transferencia"]).count(), 500),
+            }
+            return Response(datos)
+
         if alerta == "bajo":
             qs = qs.filter(
                 stock_actual__lte=F("stock_minimo"), stock_actual__gt=0)
@@ -1044,10 +1169,25 @@ class ExportarInventarioView(APIView):
         ws.row_dimensions[2].height = 20
         ws.merge_cells(f"A2:{ultima_col}2")
         c = ws["A2"]
+        # Qué filtro se usó, para que un Excel de "solo agotados" no se
+        # confunda con el inventario completo.
+        filtros_txt = []
+        if alerta == "bajo":
+            filtros_txt.append("Solo stock bajo")
+        elif alerta == "agotado":
+            filtros_txt.append("Solo agotados")
+        if categoria_id:
+            cat = inventarios[0].producto.categoria if inventarios else None
+            filtros_txt.append(f"Categoría: {cat.nombre if cat else '—'}")
+        if activo == "false":
+            filtros_txt.append("Productos inactivos")
+        elif activo not in ("true", "false"):
+            filtros_txt.append("Activos e inactivos")
         c.value     = (
             f"Generado: {now.strftime('%d/%m/%Y %H:%M')}  |  "
             f"{tienda_label}  |  "
-            f"Registros: {len(inventarios)}"
+            + "".join(f"{t}  |  " for t in filtros_txt)
+            + f"Registros: {len(inventarios)}"
         )
         c.font      = f_sub
         c.fill      = fill(C_AZUL_MEDIO)
@@ -1267,14 +1407,9 @@ class ExportarInventarioView(APIView):
         ws2.freeze_panes = "A4"
 
         # ── Hoja 3: Historial de movimientos de daño ─────────
-        mov_qs = MovimientoInventario.objects.filter(tipo="dano").select_related(
-            "producto", "tienda", "empleado"
-        )
-        if not es_superadmin(request):
-            mov_qs = mov_qs.filter(tienda__empresa=get_empresa(request))
-        if tienda_id:
-            mov_qs = mov_qs.filter(tienda_id=tienda_id)
-        movimientos = list(mov_qs.order_by("-created_at")[:500])
+        mov_qs = _movs(tipo="dano")
+        movimientos = (list(mov_qs.order_by("-created_at")[:500])
+                       if "danos" in hojas else [])
 
         if movimientos:
             ws3 = wb.create_sheet(title="Historial Daños")
@@ -1352,14 +1487,9 @@ class ExportarInventarioView(APIView):
             ws3.freeze_panes = "A4"
 
         # ── Hoja 4: Ajustes manuales + transferencias ─────────
-        ajustes_qs = MovimientoInventario.objects.filter(
-            referencia_tipo__in=["manual", "transferencia"],
-        ).select_related("producto", "tienda", "empleado")
-        if not es_superadmin(request):
-            ajustes_qs = ajustes_qs.filter(tienda__empresa=get_empresa(request))
-        if tienda_id:
-            ajustes_qs = ajustes_qs.filter(tienda_id=tienda_id)
-        ajustes = list(ajustes_qs.order_by("-created_at")[:500])
+        ajustes_qs = _movs(referencia_tipo__in=["manual", "transferencia"])
+        ajustes = (list(ajustes_qs.order_by("-created_at")[:500])
+                   if "ajustes" in hojas else [])
 
         if ajustes:
             C_TEAL   = "117A65"
@@ -1461,6 +1591,9 @@ class ExportarInventarioView(APIView):
 
             ws4.freeze_panes = "A4"
 
+        if "averias" not in hojas:
+            del wb["Averías"]
+
         fecha_str = now.strftime("%Y%m%d_%H%M")
         response  = HttpResponse(
             content_type=(
@@ -1481,8 +1614,11 @@ class TransferenciaInventarioView(APIView):
     POST /api/productos/transferencias/
     Mueve stock de una tienda a otra para el mismo producto.
     Body: { producto_id, tienda_origen_id, tienda_destino_id, cantidad, observacion }
+
+    Solo el admin: mueve inventario de dos tiendas, y el supervisor responde
+    solo por la suya (para eso tiene Ajustar stock).
     """
-    permission_classes = [EsAdminOSupervisor]
+    permission_classes = [EsAdmin]
 
     @transaction.atomic
     def post(self, request):
@@ -1493,7 +1629,8 @@ class TransferenciaInventarioView(APIView):
         observacion      = request.data.get("observacion", "")
 
         # Validaciones básicas
-        if not all([producto_id, tienda_origen_id, tienda_destino_id, cantidad_raw]):
+        # La cantidad se revisa aparte: 0 es un valor, no un campo vacío.
+        if not all([producto_id, tienda_origen_id, tienda_destino_id])                 or cantidad_raw in (None, ""):
             return Response({"error": "Faltan campos requeridos."}, status=400)
 
         if str(tienda_origen_id) == str(tienda_destino_id):
@@ -1501,6 +1638,8 @@ class TransferenciaInventarioView(APIView):
 
         try:
             cantidad = Decimal(str(cantidad_raw))
+            if not cantidad.is_finite():
+                raise ValueError
         except Exception:
             return Response({"error": "Cantidad inválida."}, status=400)
 
@@ -1514,12 +1653,26 @@ class TransferenciaInventarioView(APIView):
         except Producto.DoesNotExist:
             return Response({"error": "Producto no encontrado."}, status=404)
 
+        error = _error_unidades_enteras(producto, cantidad)
+        if error:
+            return Response({"error": error}, status=400)
+
         try:
             qs_tienda      = Tienda.objects if not empresa else Tienda.objects.filter(empresa=empresa)
             tienda_origen  = qs_tienda.get(pk=tienda_origen_id)
             tienda_destino = qs_tienda.get(pk=tienda_destino_id)
         except Tienda.DoesNotExist:
             return Response({"error": "Tienda no encontrada."}, status=404)
+
+        # Las dos tiendas y el producto, de la misma empresa (también para el
+        # superadmin, que no tiene filtro de empresa).
+        ajenos = ajenos_a_empresa(
+            producto.empresa_id, tienda=[tienda_origen, tienda_destino])
+        if ajenos:
+            return Response(
+                {"error": "No se puede transferir entre empresas: "
+                          f"{', '.join(ajenos)} no es de la empresa del producto."},
+                status=400)
 
         # Asegurar filas en inventario antes de lockear (get_or_create maneja race)
         Inventario.objects.get_or_create(
@@ -1540,8 +1693,8 @@ class TransferenciaInventarioView(APIView):
 
         if inv_origen.stock_actual < cantidad:
             return Response({
-                "error": f"Stock insuficiente en {tienda_origen.nombre}. "
-                         f"Disponible: {inv_origen.stock_actual}."
+                "error": f"{tienda_origen.nombre} solo tiene "
+                         f"{_unidades(max(inv_origen.stock_actual, 0))}."
             }, status=400)
 
         # Mover stock
@@ -1551,7 +1704,8 @@ class TransferenciaInventarioView(APIView):
         inv_destino.save(update_fields=["stock_actual"])
 
         empleado = request.user
-        obs = observacion or f"Transferencia a {tienda_destino.nombre}"
+        nota = (observacion or "").strip()
+        obs = f"Transferencia a {tienda_destino.nombre}" + (f" · {nota}" if nota else "")
 
         MovimientoInventario.objects.create(
             producto=producto, tienda=tienda_origen,
@@ -1565,7 +1719,7 @@ class TransferenciaInventarioView(APIView):
             empleado=empleado, tipo="transferencia",
             cantidad=cantidad,
             referencia_tipo="transferencia",
-            observacion=f"Recibido desde {tienda_origen.nombre}",
+            observacion=f"Recibido desde {tienda_origen.nombre}" + (f" · {nota}" if nota else ""),
         )
 
         return Response({

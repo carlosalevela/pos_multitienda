@@ -1,5 +1,6 @@
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
+import uuid
 
 from django.db import transaction
 from django.db.models import Q, Sum
@@ -220,10 +221,15 @@ class SeparadoListCreateView(generics.ListCreateAPIView):
                                           "superar el total del separado."})
 
                 AbonoSeparado.objects.create(
-                    separado    = separado,
-                    empleado    = _get_empleado(request),
-                    monto       = monto,
-                    metodo_pago = metodo_pago,
+                    separado        = separado,
+                    empleado        = _get_empleado(request),
+                    monto           = monto,
+                    metodo_pago     = metodo_pago,
+                    # El efectivo nunca lleva cuenta.
+                    cuenta_bancaria_id = (
+                        None if metodo_pago == "efectivo"
+                        else (cuenta_destino_id or None)
+                    ),
                 )
 
                 separado.abono_acumulado += monto
@@ -295,15 +301,61 @@ class AbonarSeparadoView(APIView):
                 {"error": f"Este separado está {separado.estado}."},
                 status=400)
 
-        monto_raw = request.data.get("monto")
-        try:
-            monto = Decimal(str(monto_raw))
-        except (InvalidOperation, TypeError):
-            return Response({"error": "El monto debe ser un número válido."}, status=400)
-        if monto <= 0:
-            return Response({"error": "El monto debe ser mayor a 0."}, status=400)
-        metodo_pago       = request.data.get("metodo_pago", "efectivo")
-        cuenta_destino_id = request.data.get("cuenta_destino")
+        # -- Pagos: uno o varios (pago mixto) -------------------------
+        # Formato nuevo (mixto):
+        #   {"pagos": [{"monto": 50000, "metodo_pago": "efectivo"},
+        #              {"monto": 30000, "metodo_pago": "transferencia",
+        #               "cuenta_destino": 3}]}
+        # Formato viejo (un solo pago):
+        #   {"monto": 80000, "metodo_pago": "efectivo"}
+        # Se mantiene el viejo para no romper apps sin actualizar.
+        pagos_raw = request.data.get("pagos")
+
+        if pagos_raw in (None, ""):
+            pagos_raw = [{
+                "monto":          request.data.get("monto"),
+                "metodo_pago":    request.data.get("metodo_pago", "efectivo"),
+                "cuenta_destino": request.data.get("cuenta_destino"),
+            }]
+
+        if not isinstance(pagos_raw, list) or not pagos_raw:
+            return Response(
+                {"error": "Debes enviar al menos un pago."}, status=400)
+
+        metodos_validos = {m[0] for m in MovimientoCaja.METODO_CHOICES}
+        pagos = []
+        for i, item in enumerate(pagos_raw, start=1):
+            if not isinstance(item, dict):
+                return Response(
+                    {"error": f"Pago {i}: formato invalido."}, status=400)
+            try:
+                m_monto = Decimal(str(item.get("monto")))
+            except (InvalidOperation, TypeError):
+                return Response(
+                    {"error": f"Pago {i}: el monto debe ser un numero valido."},
+                    status=400)
+            if m_monto <= 0:
+                return Response(
+                    {"error": f"Pago {i}: el monto debe ser mayor a 0."},
+                    status=400)
+
+            m_metodo = item.get("metodo_pago") or "efectivo"
+            if m_metodo not in metodos_validos:
+                return Response(
+                    {"error": f"Pago {i}: metodo de pago '{m_metodo}' no valido."},
+                    status=400)
+
+            # Efectivo nunca lleva cuenta bancaria.
+            m_cuenta = None if m_metodo == "efectivo" else (
+                item.get("cuenta_destino") or None)
+
+            pagos.append({
+                "monto":          m_monto,
+                "metodo_pago":    m_metodo,
+                "cuenta_destino": m_cuenta,
+            })
+
+        monto = sum((p["monto"] for p in pagos), Decimal("0"))
 
         if monto > separado.saldo_pendiente:
             return Response(
@@ -311,12 +363,16 @@ class AbonarSeparadoView(APIView):
                           f"${separado.saldo_pendiente}."},
                 status=400)
 
-        AbonoSeparado.objects.create(
-            separado    = separado,
-            empleado    = _get_empleado(request),
-            monto       = monto,
-            metodo_pago = metodo_pago,
-        )
+        empleado = _get_empleado(request)
+
+        for p in pagos:
+            AbonoSeparado.objects.create(
+                separado           = separado,
+                empleado           = empleado,
+                monto              = p["monto"],
+                metodo_pago        = p["metodo_pago"],
+                cuenta_bancaria_id = p["cuenta_destino"],
+            )
 
         separado.abono_acumulado += monto
         separado.saldo_pendiente -= monto
@@ -333,24 +389,37 @@ class AbonarSeparadoView(APIView):
         ).first()
 
         if sesion:
-            MovimientoCaja.objects.create(
-                sesion             = sesion,
-                tipo               = "abono_separado",
-                metodo_pago        = metodo_pago,
-                monto              = monto,
-                referencia_id      = separado.id,
-                empleado           = _get_empleado(request),
-                cuenta_bancaria_id = cuenta_destino_id or None,
-                descripcion        = (
-                    f"Abono separado #{separado.id} - "
-                    f"{separado.cliente.nombre} "
-                    f"{separado.cliente.apellido}"
-                ),
-            )
+            # Un MovimientoCaja por metodo de pago. Asi el cierre, el formato
+            # diario y el resumen por cuenta siguen cuadrando sin cambios:
+            # cada fila lleva su propio metodo_pago y su propia cuenta.
+            #
+            # Todas comparten grupo_pago para que los reportes las cuenten
+            # como UN solo pago del cliente y no como varios abonos.
+            grupo = uuid.uuid4().hex
+            for p in pagos:
+                MovimientoCaja.objects.create(
+                    sesion             = sesion,
+                    grupo_pago         = grupo,
+                    tipo               = "abono_separado",
+                    metodo_pago        = p["metodo_pago"],
+                    monto              = p["monto"],
+                    referencia_id      = separado.id,
+                    empleado           = empleado,
+                    cuenta_bancaria_id = p["cuenta_destino"],
+                    descripcion        = (
+                        f"Abono separado #{separado.id} - "
+                        f"{separado.cliente.nombre} "
+                        f"{separado.cliente.apellido}"
+                    ),
+                )
 
         return Response({
             "detail":          "Abono registrado correctamente.",
             "abono":           float(monto),
+            "pagos": [
+                {"monto": float(p["monto"]), "metodo_pago": p["metodo_pago"]}
+                for p in pagos
+            ],
             "abono_acumulado": float(separado.abono_acumulado),
             "saldo_pendiente": float(separado.saldo_pendiente),
             "estado":          separado.estado,

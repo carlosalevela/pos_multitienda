@@ -5,8 +5,14 @@ from .models import Venta, DetalleVenta, PagoVenta
 from productos.models import Producto, Inventario, MovimientoInventario
 from caja.models import SesionCaja
 from clientes.models import Cliente
-from core.permissions import es_superadmin, get_empresa
+from core.permissions import es_superadmin, get_empresa, ajenos_a_empresa
 from devoluciones.models import Devolucion, DetalleDevolucion
+
+
+def _primera_mayuscula(t):
+    """"el producto ARETES PLATA" → "El producto ARETES PLATA" (capitalize()
+    pasaría el nombre a minúsculas)."""
+    return t[:1].upper() + t[1:]
 
 
 class PagoVentaSerializer(serializers.ModelSerializer):
@@ -141,6 +147,18 @@ class VentaSerializer(serializers.ModelSerializer):
         sesion = attrs.get("sesion_caja")
         if sesion and sesion.estado != "abierta":
             raise serializers.ValidationError("La sesión de caja no está abierta.")
+
+        # Solo productos de la empresa de la tienda (también el superadmin).
+        tienda = attrs.get("tienda") or (sesion.tienda if sesion else None)
+        if tienda is not None:
+            ajenos = ajenos_a_empresa(
+                tienda.empresa_id,
+                producto=[d.get("producto") for d in attrs.get("detalles", [])],
+                cliente=[attrs.get("cliente")])
+            if ajenos:
+                raise serializers.ValidationError(
+                    f"{_primera_mayuscula(', '.join(ajenos))} no es de la empresa de "
+                    "esta tienda.")
 
         if attrs.get("a_credito"):
             cliente = attrs.get("cliente")
@@ -287,6 +305,16 @@ class CambioPOSSerializer(serializers.Serializer):
     # ── Validación cruzada ────────────────────────────────────────────────────
 
     def validate(self, attrs):
+        # Lo devuelto y lo nuevo, de la empresa de la tienda de la caja.
+        ajenos = ajenos_a_empresa(
+            attrs["sesion_caja"].tienda.empresa_id,
+            producto=[i["producto"] for i in attrs["detalles_devueltos"]]
+                     + [d["producto"] for d in attrs["productos_nuevos"]])
+        if ajenos:
+            raise serializers.ValidationError(
+                f"{_primera_mayuscula(', '.join(ajenos))} no es de la empresa de "
+                "esta tienda.")
+
         total_devuelto = Decimal("0")
         for item in attrs["detalles_devueltos"]:
             total_devuelto += item["producto"].precio_venta * item["cantidad"]

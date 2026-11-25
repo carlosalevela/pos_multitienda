@@ -410,7 +410,7 @@ def enviar_pdf_cierre(empresa_id: int, tienda_id: int,
 
 # ── Envío de PDF con template aprobado cierre_pdf ────────
 _TEMPLATE_PDF                = "cierre_pdf"
-_TEMPLATE_FORMATO_DIARIO     = "foto_registro_diario_"
+_TEMPLATE_FORMATO_DIARIO     = "comprobante_turno_diario"
 _TEMPLATE_FORMATO_DIARIO_LANG = "es_CO"
 
 
@@ -503,7 +503,7 @@ def enviar_foto_registro_diario(empresa_id: int, tienda_id: int,
                                  tienda_nombre: str, fecha: str) -> dict:
     """
     Sube el PDF del Registro de Movimiento Diario a Meta y lo envía
-    usando el template 'foto_registro_diario'.
+    usando el template 'comprobante_turno_diario' (categoría Utilidad).
     Body: {{1}} = tienda_nombre, {{2}} = fecha (DD/MM/YYYY).
     """
     from .models import WhatsAppConfig, WhatsAppDestinatario

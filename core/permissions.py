@@ -2,7 +2,14 @@ from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.exceptions import PermissionDenied
 
 
+# `message` es el texto del 403 cuando el rol no alcanza (en español; DRF
+# lo pone en inglés). Sin sesión sigue respondiendo 401, que es lo que la
+# app usa para renovar el token.
+
+
 class EsSuperAdmin(IsAuthenticated):
+    message = "Solo el superadministrador puede hacer esto."
+
     def has_permission(self, request, view):
         return super().has_permission(request, view) and \
                request.user.rol == "superadmin"
@@ -10,6 +17,8 @@ class EsSuperAdmin(IsAuthenticated):
 
 class EsAdmin(IsAuthenticated):
     """Superadmin + admin de empresa."""
+    message = "Solo el administrador puede hacer esto."
+
     def has_permission(self, request, view):
         return super().has_permission(request, view) and \
                request.user.rol in ["superadmin", "admin"]
@@ -17,6 +26,8 @@ class EsAdmin(IsAuthenticated):
 
 class EsAdminOSupervisor(IsAuthenticated):
     """Superadmin + admin + supervisor."""
+    message = "Solo el administrador o el supervisor pueden hacer esto."
+
     def has_permission(self, request, view):
         return super().has_permission(request, view) and \
                request.user.rol in ["superadmin", "admin", "supervisor"]
@@ -24,6 +35,8 @@ class EsAdminOSupervisor(IsAuthenticated):
 
 class EsAdminSupervisorOCajero(IsAuthenticated):
     """Superadmin + admin + supervisor + cajero."""
+    message = "No tienes permiso para hacer esto."
+
     def has_permission(self, request, view):
         return super().has_permission(request, view) and \
                request.user.rol in ["superadmin", "admin", "supervisor", "cajero"]
@@ -31,6 +44,30 @@ class EsAdminSupervisorOCajero(IsAuthenticated):
 
 # Alias semántico — mismo conjunto de roles
 EsCualquierRol = EsAdminSupervisorOCajero
+
+
+def ajenos_a_empresa(empresa_id, **grupos):
+    """Nombres de lo que no es de la empresa [empresa_id].
+
+    Las validaciones "¿es de tu empresa?" no aplican al superadmin, que
+    maneja todas; pero ni él puede mezclar empresas en una misma operación
+    (una compra de la empresa A con un producto de la B dejaba el producto
+    de B en el inventario de A, y de ahí se vendía).
+
+    Uso: ajenos_a_empresa(1, tienda=[t], producto=[p1, p2])
+         → ["la tienda X", "el producto Y"] (sin repetir).
+    """
+    articulo = {"tienda": "la tienda", "producto": "el producto",
+                "proveedor": "el proveedor", "cliente": "el cliente"}
+    vistos = []
+    for tipo, objetos in grupos.items():
+        for o in objetos:
+            if o is None or o.empresa_id == empresa_id:
+                continue
+            txt = f"{articulo.get(tipo, tipo)} {o.nombre}"
+            if txt not in vistos:
+                vistos.append(txt)
+    return vistos
 
 
 def es_superadmin(request):

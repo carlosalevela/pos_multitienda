@@ -16,7 +16,7 @@ from core.permissions import EsAdminOSupervisor, es_superadmin, get_empresa
 from devoluciones.models import Devolucion
 from ventas.models import PagoVenta, Venta
 
-from .models import SesionCaja
+from .models import SesionCaja, contar_pagos
 from .serializers import (
     AbrirCajaSerializer, CerrarCajaSerializer,
     SesionCajaListaSerializer, SesionCajaResumenSerializer, SesionCajaSerializer,
@@ -357,7 +357,7 @@ class ResumenCierreView(APIView):
         a_post_ef  = agg(base_a_post.filter(metodo_pago="efectivo"))
         a_post_tar = agg(base_a_post.filter(metodo_pago="tarjeta"))
         a_post_tra = agg(base_a_post.filter(metodo_pago="transferencia"))
-        num_abonos = base_a_post.count()
+        num_abonos = contar_pagos(base_a_post)
 
         # Total efectivo abono_separado (para monto_esperado — invariante)
         a_efectivo = a_ini_ef + a_post_ef
@@ -911,7 +911,8 @@ class EnviarPdfWhatsAppView(APIView):
             from caja.models import MovimientoCaja as _Mov
             _abonos_ef  = _Mov.objects.filter(sesion=sesion, tipo="abono_separado", metodo_pago="efectivo").aggregate(t=Sum("monto"))["t"] or Decimal("0")
             _abonos_tot = _Mov.objects.filter(sesion=sesion, tipo="abono_separado").aggregate(t=Sum("monto"))["t"] or Decimal("0")
-            _abonos_n   = _Mov.objects.filter(sesion=sesion, tipo="abono_separado").count()
+            _abonos_n   = contar_pagos(
+                _Mov.objects.filter(sesion=sesion, tipo="abono_separado"))
 
             # Bonos redimidos en ventas de este turno
             _bono_puro   = base_v.filter(metodo_pago="bono").aggregate(t=Sum("total"))["t"] or Decimal("0")

@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from .models import Proveedor, Compra, DetalleCompra, DistribucionDetalle
 from productos.models import Categoria
-from core.permissions import es_superadmin, get_empresa
+from core.permissions import es_superadmin, get_empresa, ajenos_a_empresa
 
 
 # ── Helper local ───────────────────────────────────────────────
@@ -202,6 +202,21 @@ class CompraSerializer(serializers.ModelSerializer):
                     raise serializers.ValidationError(
                         "En pedidos multi-tienda, todos los productos deben "
                         "especificar la distribución por tienda.")
+
+        # Todo de la empresa del proveedor, también para el superadmin.
+        proveedor = attrs.get("proveedor") or getattr(self.instance, "proveedor", None)
+        if proveedor is not None:
+            ajenos = ajenos_a_empresa(
+                proveedor.empresa_id,
+                tienda=[tienda] + [dist.get("tienda")
+                                   for d in detalles
+                                   for dist in (d.get("distribuciones") or [])],
+                producto=[d.get("producto") for d in detalles],
+            )
+            if ajenos:
+                raise serializers.ValidationError(
+                    "No se pueden mezclar empresas en una compra: "
+                    f"{', '.join(ajenos)} no es de la empresa del proveedor.")
         return attrs
 
     def create(self, validated_data):

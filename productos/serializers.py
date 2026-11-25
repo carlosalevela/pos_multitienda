@@ -186,9 +186,24 @@ class InventarioSerializer(serializers.ModelSerializer):
 
 
 class AjusteInventarioSerializer(serializers.Serializer):
-    tipo        = serializers.ChoiceField(choices=["entrada", "salida", "ajuste", "averia"])
-    cantidad    = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"))
+    tipo        = serializers.ChoiceField(
+        choices=["entrada", "salida", "ajuste", "averia"],
+        error_messages={"invalid_choice": "Tipo de ajuste inválido."})
+    # El conteo ("ajuste") fija el stock y puede dejarlo en 0: un conteo
+    # físico que no encuentra unidades. Los demás tipos mueven unidades y
+    # piden más de 0.
+    cantidad    = serializers.DecimalField(
+        max_digits=12, decimal_places=2, min_value=Decimal("0"),
+        error_messages={"min_value": "La cantidad no puede ser negativa.",
+                        "invalid":   "Cantidad inválida.",
+                        "required":  "Falta la cantidad."})
     observacion = serializers.CharField(required=False, allow_blank=True)
+
+    def validate(self, data):
+        if data["tipo"] != "ajuste" and data["cantidad"] <= 0:
+            raise serializers.ValidationError(
+                {"cantidad": "La cantidad debe ser mayor a cero."})
+        return data
 
 
 class MovimientoInventarioSerializer(serializers.ModelSerializer):
@@ -226,13 +241,25 @@ class ImportarProductoItemSerializer(serializers.Serializer):
     codigo_barras    = serializers.CharField(
         required=False, allow_blank=True, allow_null=True, default=None)
     categoria_nombre = serializers.CharField(required=False, allow_blank=True, default='')
-    precio_venta     = serializers.DecimalField(max_digits=12, decimal_places=2, default=0)
-    precio_compra    = serializers.DecimalField(max_digits=12, decimal_places=2, default=0)
+    # Ningún precio ni cantidad puede ser negativo. Antes el import por
+    # archivo los dejaba pasar: un Excel con precio -9000 creaba el producto.
+    precio_venta     = serializers.DecimalField(
+        max_digits=12, decimal_places=2, default=0, min_value=Decimal('0'),
+        error_messages={'min_value': 'No puede ser negativo.'})
+    precio_compra    = serializers.DecimalField(
+        max_digits=12, decimal_places=2, default=0, min_value=Decimal('0'),
+        error_messages={'min_value': 'No puede ser negativo.'})
     precio_mayoreo          = serializers.DecimalField(
-        max_digits=12, decimal_places=2, required=False, allow_null=True, default=None)
+        max_digits=12, decimal_places=2, required=False, allow_null=True,
+        default=None, min_value=Decimal('0'), error_messages={'min_value': 'No puede ser negativo.'})
     cantidad_minima_mayoreo = serializers.IntegerField(
         required=False, allow_null=True, default=None, min_value=1)
-    stock_actual     = serializers.DecimalField(max_digits=12, decimal_places=2, default=0)
-    stock_minimo     = serializers.DecimalField(max_digits=12, decimal_places=2, default=0)
+    stock_actual     = serializers.DecimalField(
+        max_digits=12, decimal_places=2, default=0, min_value=Decimal('0'),
+        error_messages={'min_value': 'No puede ser negativo.'})
+    stock_minimo     = serializers.DecimalField(
+        max_digits=12, decimal_places=2, default=0, min_value=Decimal('0'),
+        error_messages={'min_value': 'No puede ser negativo.'})
     stock_maximo     = serializers.DecimalField(
-        max_digits=12, decimal_places=2, required=False, allow_null=True, default=None)
+        max_digits=12, decimal_places=2, required=False, allow_null=True,
+        default=None, min_value=Decimal('0'), error_messages={'min_value': 'No puede ser negativo.'})

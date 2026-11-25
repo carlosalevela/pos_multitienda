@@ -133,12 +133,21 @@ class DetalleSeparadoSerializer(serializers.ModelSerializer):
 class AbonoSeparadoSerializer(serializers.ModelSerializer):
     empleado_nombre = serializers.SerializerMethodField()
     cliente_nombre  = serializers.SerializerMethodField()
+    cuenta_nombre   = serializers.SerializerMethodField()
+    cuenta_tipo     = serializers.SerializerMethodField()
 
     class Meta:
         model  = AbonoSeparado
         fields = ['id', 'separado', 'empleado', 'empleado_nombre',
-                  'cliente_nombre', 'monto', 'metodo_pago', 'created_at']
+                  'cliente_nombre', 'monto', 'metodo_pago',
+                  'cuenta_nombre', 'cuenta_tipo', 'created_at']
         read_only_fields = ['id', 'empleado', 'created_at']
+
+    def get_cuenta_nombre(self, obj):
+        return obj.cuenta_bancaria.nombre if obj.cuenta_bancaria else None
+
+    def get_cuenta_tipo(self, obj):
+        return obj.cuenta_bancaria.tipo if obj.cuenta_bancaria else None
 
     def get_empleado_nombre(self, obj):
         if obj.empleado:

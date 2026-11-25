@@ -6,7 +6,7 @@ from django.db.models.functions import Coalesce
 from rest_framework import serializers
 
 from core.permissions import es_superadmin, get_empresa
-from .models import SesionCaja
+from .models import SesionCaja, contar_pagos
 
 
 # ── Serializer ultra-ligero para la lista paginada ─────────────
@@ -317,7 +317,7 @@ class SesionCajaResumenSerializer(serializers.ModelSerializer):
         return float(self._abono_post_qs(obj).aggregate(t=Sum("monto"))["t"] or 0)
     def get_abonos_credito_efectivo(self, obj): return self._asum(obj, "abono_credito", "efectivo")
     def get_num_abonos(self, obj):
-        return self._abono_post_qs(obj).count()
+        return contar_pagos(self._abono_post_qs(obj))
 
     def get_ingresos_sep_efectivo(self, obj):
         return float(self._ingreso_sep_qs(obj).filter(metodo_pago="efectivo").aggregate(t=Sum("monto"))["t"] or 0)
@@ -463,6 +463,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
     compra_bonos_tarjeta         = serializers.SerializerMethodField()
     compra_bonos_transferencia   = serializers.SerializerMethodField()
     compra_bonos_total           = serializers.SerializerMethodField()
+    compra_bonos_detalle         = serializers.SerializerMethodField()
     num_compra_bonos             = serializers.SerializerMethodField()
 
     class Meta:
@@ -497,6 +498,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
             "monto_esperado", "cuentas_resumen",
             "compra_bonos_efectivo", "compra_bonos_tarjeta",
             "compra_bonos_transferencia", "compra_bonos_total", "num_compra_bonos",
+            "compra_bonos_detalle",
         ]
         read_only_fields = [
             "id", "empleado", "fecha_apertura", "fecha_cierre",
@@ -663,6 +665,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
                 "cliente":        cliente or "Consumidor Final",
                 "metodo_pago":    v.metodo_pago,
                 "cuenta_nombre":  v.cuenta_destino.nombre if v.cuenta_destino else None,
+                "cuenta_tipo":    v.cuenta_destino.tipo if v.cuenta_destino else None,
                 "total":          float(v.total),
                 "productos":      productos,
             })
@@ -703,6 +706,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
                 "diferencia":          float(d.diferencia or 0),
                 "metodo":              metodo,
                 "cuenta_nombre":       d.cuenta_destino.nombre if d.cuenta_destino else None,
+                "cuenta_tipo":         d.cuenta_destino.tipo if d.cuenta_destino else None,
                 "producto_reemplazo":  d.producto_reemplazo.nombre if d.producto_reemplazo else None,
                 "reemplazos":          reemplazos_lista,
                 "productos_devueltos": productos,
@@ -744,6 +748,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
                 "descripcion":   m.descripcion,
                 "hora":          hora,
                 "cuenta_nombre": m.cuenta_bancaria.nombre if m.cuenta_bancaria else None,
+                "cuenta_tipo":   m.cuenta_bancaria.tipo if m.cuenta_bancaria else None,
             })
         return result
     def get_abonos_credito_efectivo(self, obj):
@@ -753,7 +758,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
     def get_ingresos_manual(self, obj):
         return float(obj.movimientos.filter(tipo="ingreso_manual", metodo_pago="efectivo").aggregate(t=Sum("monto"))["t"] or 0)
     def get_num_abonos(self, obj):
-        return self._abono_post_qs(obj).count()
+        return contar_pagos(self._abono_post_qs(obj))
 
     # ── Devoluciones ──────────────────────────────────────────
 
@@ -806,8 +811,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
 
     def get_cuentas_resumen(self, obj):
         from configuracion.models import CuentaBancaria
-        from ventas.models import Venta
-        from .models import MovimientoCaja
+        from configuracion.resumen_cuentas import resumen_cuentas
         from django.db.models import Q
 
         cuentas = CuentaBancaria.objects.filter(
@@ -815,56 +819,33 @@ class SesionCajaSerializer(serializers.ModelSerializer):
         ).filter(
             Q(tienda=obj.tienda) | Q(tienda__isnull=True)
         )
-
-        # Ventas por cuenta
-        base_ventas = Venta.objects.filter(
-            tienda=obj.tienda, estado="completada", cuenta_destino__isnull=False
-        )
-        sesion_totals = {}
-        for row in (base_ventas.filter(sesion_caja=obj)
-                    .values("cuenta_destino_id").annotate(t=Sum("total"))):
-            sesion_totals[row["cuenta_destino_id"]] = float(row["t"] or 0)
-        acum_totals = {}
-        for row in base_ventas.values("cuenta_destino_id").annotate(t=Sum("total")):
-            acum_totals[row["cuenta_destino_id"]] = float(row["t"] or 0)
-
-        # Abonos separados no-efectivo por cuenta
-        base_abonos = MovimientoCaja.objects.filter(
-            sesion__tienda=obj.tienda,
-            tipo="abono_separado",
-            cuenta_bancaria__isnull=False,
-            metodo_pago__in=["tarjeta", "transferencia"],
-        )
-        for row in (base_abonos.filter(sesion=obj)
-                    .values("cuenta_bancaria_id").annotate(t=Sum("monto"))):
-            cid = row["cuenta_bancaria_id"]
-            sesion_totals[cid] = sesion_totals.get(cid, 0) + float(row["t"] or 0)
-        for row in base_abonos.values("cuenta_bancaria_id").annotate(t=Sum("monto")):
-            cid = row["cuenta_bancaria_id"]
-            acum_totals[cid] = acum_totals.get(cid, 0) + float(row["t"] or 0)
-
-        result = []
-        for c in cuentas:
-            sesion_t = sesion_totals.get(c.id, 0)
-            acum_t   = acum_totals.get(c.id, 0)
-            if sesion_t == 0 and acum_t == 0:
-                continue
-            result.append({
-                "id":              c.id,
-                "nombre":          c.nombre,
-                "tipo":            c.tipo,
-                "tipo_display":    c.get_tipo_display(),
-                "numero":          c.numero,
-                "sesion_total":    sesion_t,
-                "total_acumulado": acum_t,
-            })
-        return result
+        return resumen_cuentas(obj.tienda, cuentas, sesion=obj)
 
     # ── Compra de bonos ───────────────────────────────────────
 
     def _compra_bonos_qs(self, obj):
         from bonos.models import Bono
         return Bono.objects.filter(venta_origen__sesion_caja=obj)
+
+    def get_compra_bonos_detalle(self, obj):
+        """
+        Cada bono vendido con el metodo y el tipo de cuenta que lo recibio.
+        El bono no guarda cuenta propia: se toma la de su venta de origen,
+        para poder separar Nequi / DaviPlata / Bancolombia en el formato.
+        """
+        return [
+            {
+                "monto":       float(b.valor_original),
+                "metodo_pago": b.metodo_pago,
+                "cuenta_tipo": (
+                    b.venta_origen.cuenta_destino.tipo
+                    if b.venta_origen and b.venta_origen.cuenta_destino
+                    else None
+                ),
+            }
+            for b in self._compra_bonos_qs(obj)
+                         .select_related("venta_origen__cuenta_destino")
+        ]
 
     def get_compra_bonos_efectivo(self, obj):
         return float(self._compra_bonos_qs(obj).filter(metodo_pago="efectivo").aggregate(t=Sum("valor_original"))["t"] or 0)

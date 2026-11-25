@@ -106,6 +106,11 @@ class AbonoSeparado(models.Model):
     empleado    = models.ForeignKey("usuarios.Empleado", on_delete=models.SET_NULL, null=True)
     monto       = models.DecimalField(max_digits=12, decimal_places=2)
     metodo_pago = models.CharField(max_length=20, default="efectivo")
+    cuenta_bancaria = models.ForeignKey(
+        "configuracion.CuentaBancaria", on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="abonos_separados",
+        help_text="A que cuenta entro el pago. Null en efectivo y en los "
+                  "abonos anteriores a este campo.")
     created_at  = models.DateTimeField(auto_now_add=True)
 
     class Meta:

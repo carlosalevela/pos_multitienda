@@ -57,6 +57,7 @@ INSTALLED_APPS = [
     'configuracion',
     'documentos',
     'bonos',
+    'nomina',
 ]
 
 MIDDLEWARE = [

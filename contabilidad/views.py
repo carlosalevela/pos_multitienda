@@ -14,23 +14,17 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from caja.models import MovimientoCaja, SesionCaja
+from caja.models import MovimientoCaja, SesionCaja, contar_pagos
 from core.permissions import (
-    EsAdminOSupervisor, EsAdminSupervisorOCajero,
+    EsAdmin, EsAdminOSupervisor, EsAdminSupervisorOCajero,
     es_superadmin, get_empresa, scope_qs,
 )
 from devoluciones.models import Devolucion
 from productos.models import MovimientoInventario
 from ventas.models import DetalleVenta, PagoVenta, Venta
 
-from .models import Gasto
+from .models import CATEGORIAS_SOLO_ADMIN, Gasto, clave_categoria
 from .serializers import GastoSerializer
-
-
-CATEGORIAS_SOLO_ADMIN = {
-    'arriendo', 'nomina', 'servicios', 'mercancia',
-    'recibo', 'proveedor', 'impuesto', 'administrativo',
-}
 
 MESES = [
     "", "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
@@ -115,9 +109,9 @@ class GastoListCreateView(generics.ListCreateAPIView):
             fecha = self.request.query_params.get("fecha") or str(timezone.localdate())
             return qs.filter(
                 tienda_id=user.tienda_id,
-                created_at__date=fecha,
+                fecha=fecha,
                 visibilidad='todos',
-            ).order_by("-created_at")
+            ).order_by("-fecha", "-created_at")
 
         fecha_ini   = self.request.query_params.get("fecha_ini")
         fecha_fin   = self.request.query_params.get("fecha_fin")
@@ -127,17 +121,21 @@ class GastoListCreateView(generics.ListCreateAPIView):
         visibilidad = self.request.query_params.get("visibilidad")
 
         if fecha_ini and fecha_fin:
-            qs = qs.filter(created_at__date__gte=fecha_ini, created_at__date__lte=fecha_fin)
+            qs = qs.filter(fecha__gte=fecha_ini, fecha__lte=fecha_fin)
         elif fecha:
-            qs = qs.filter(created_at__date=fecha)
+            qs = qs.filter(fecha=fecha)
         else:
-            qs = qs.filter(created_at__date=timezone.localdate())
+            qs = qs.filter(fecha=timezone.localdate())
+
+        # El supervisor no ve sueldos, arriendos ni servicios.
+        if user.rol == 'supervisor':
+            qs = qs.filter(visibilidad='todos')
 
         if tienda_id:   qs = qs.filter(tienda_id=tienda_id)
         if categoria:   qs = qs.filter(categoria__iexact=categoria)
         if visibilidad: qs = qs.filter(visibilidad=visibilidad)
 
-        return qs.order_by("-created_at")
+        return qs.select_related("cuenta_bancaria", "pago_nomina").order_by("-fecha", "-created_at")
 
     def get_serializer_context(self):
         context = super().get_serializer_context()
@@ -153,27 +151,107 @@ class GastoListCreateView(generics.ListCreateAPIView):
             if str(user.tienda_id) != str(tienda_id):
                 raise PermissionDenied("Solo puedes registrar gastos en tu tienda.")
 
-        sesion_filtro = {"tienda_id": tienda_id, "estado": "abierta"}
-        if empresa:
-            sesion_filtro["tienda__empresa"] = empresa
-        sesion = SesionCaja.objects.filter(**sesion_filtro).first()
+        categoria_val = clave_categoria(self.request.data.get("categoria", ""))
+        rol           = self.request.user.rol
 
-        categoria_val       = self.request.data.get("categoria", "").lower().strip()
-        visibilidad_enviada = self.request.data.get("visibilidad", "")
-        rol                 = self.request.user.rol
-
-        if rol == 'cajero' or categoria_val not in CATEGORIAS_SOLO_ADMIN:
-            visibilidad = 'todos'
-        elif visibilidad_enviada in ('todos', 'solo_admin'):
-            visibilidad = visibilidad_enviada
-        else:
+        # Nómina, arriendo, servicios… los registra y los ve solo el admin.
+        if categoria_val in CATEGORIAS_SOLO_ADMIN:
+            if rol not in ('admin', 'superadmin'):
+                raise PermissionDenied(
+                    "Ese tipo de gasto solo lo registra el administrador.")
             visibilidad = 'solo_admin'
+        else:
+            visibilidad = 'todos'
+
+        # Va a la caja abierta solo si la plata salió de ese cajón: siempre
+        # para la cajera (registra desde Caja); para admin/supervisor solo si
+        # lo marcan ("de_caja"). Antes se pegaba siempre, y una nómina pagada
+        # por fuera descuadraba el cierre de la cajera.
+        de_caja = str(self.request.data.get("de_caja", "")).lower() in ("1", "true", "si", "sí")
+        sesion = None
+        if rol == 'cajero' or de_caja:
+            sesion_filtro = {"tienda_id": tienda_id, "estado": "abierta"}
+            if empresa:
+                sesion_filtro["tienda__empresa"] = empresa
+            sesion = SesionCaja.objects.filter(**sesion_filtro).first()
+            if de_caja and sesion is None:
+                raise ValidationError(
+                    {"de_caja": "Esa tienda no tiene la caja abierta."})
+            fecha = serializer.validated_data.get("fecha")
+            if sesion is not None and fecha and fecha != timezone.localdate():
+                raise ValidationError(
+                    {"fecha": "Un gasto que sale de la caja de hoy debe tener la fecha de hoy."})
 
         serializer.save(
             empleado    = self.request.user,
             sesion_caja = sesion,
             visibilidad = visibilidad,
         )
+
+
+class GastosPanelView(APIView):
+    """Resumen de un mes para la sección "Gastos y nómina" (solo admin).
+
+    GET ?anio=2026&mes=11[&tienda_id=1]
+    """
+    permission_classes = [EsAdmin]
+
+    def get(self, request):
+        hoy = timezone.localdate()
+        try:
+            anio = int(request.query_params.get("anio", hoy.year))
+            mes  = int(request.query_params.get("mes", hoy.month))
+            if not 1 <= mes <= 12:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ValidationError({"mes": "Mes inválido."})
+        tienda_id = request.query_params.get("tienda_id")
+
+        anio_ant, mes_ant = (anio, mes - 1) if mes > 1 else (anio - 1, 12)
+        actual, anterior = scope_qs(
+            request,
+            Gasto.objects.filter(fecha__year=anio, fecha__month=mes),
+            Gasto.objects.filter(fecha__year=anio_ant, fecha__month=mes_ant),
+            tienda_id=tienda_id,
+        )
+
+        total     = actual.aggregate(t=Sum("monto"))["t"] or Decimal("0")
+        total_ant = anterior.aggregate(t=Sum("monto"))["t"] or Decimal("0")
+
+        nomina = actual.filter(categoria="Nómina")
+        personas = {
+            (g["beneficiario_id"] or g["beneficiario_nombre"].strip().lower())
+            for g in nomina.values("beneficiario_id", "beneficiario_nombre")
+        }
+
+        def suma(qs):
+            return float(qs.aggregate(t=Sum("monto"))["t"] or 0)
+
+        return Response({
+            "anio": anio,
+            "mes":  mes,
+            "total":            float(total),
+            "cantidad":         actual.count(),
+            "total_mes_anterior": float(total_ant),
+            "variacion_pct": (
+                round((float(total) - float(total_ant)) / float(total_ant) * 100, 1)
+                if total_ant else None),
+            "nomina": {
+                "total":    suma(nomina),
+                "pagos":    nomina.count(),
+                "personas": len(personas),
+            },
+            "arriendo_servicios": suma(
+                actual.filter(categoria__in=["Arriendo", "Servicios"])),
+            "de_caja": suma(actual.filter(sesion_caja__isnull=False)),
+            "por_categoria": [
+                {"categoria": g["categoria"] or "Otros",
+                 "total": float(g["total"]), "cantidad": g["cantidad"]}
+                for g in actual.values("categoria")
+                .annotate(total=Sum("monto"), cantidad=Count("id"))
+                .order_by("-total")
+            ],
+        })
 
 
 class GastoDetailView(generics.RetrieveDestroyAPIView):
@@ -188,6 +266,10 @@ class GastoDetailView(generics.RetrieveDestroyAPIView):
         )
 
     def perform_destroy(self, instance):
+        if getattr(instance, "pago_nomina", None) is not None:
+            raise ValidationError(
+                "Este gasto es un pago de nómina; se borra desde Nómina, en el pago."
+            )
         if instance.sesion_caja and instance.sesion_caja.estado == 'cerrada':
             raise ValidationError(
                 "No se puede eliminar un gasto de una sesión ya cerrada."
@@ -207,7 +289,7 @@ class ResumenDiarioView(APIView):
             tienda_id = str(request.user.tienda_id)
 
         ventas_qs = Venta.objects.filter(estado="completada", created_at__date=fecha)
-        gastos_qs = Gasto.objects.filter(created_at__date=fecha)
+        gastos_qs = Gasto.objects.filter(fecha=fecha)
         dev_qs    = Devolucion.objects.filter(estado="procesada", created_at__date=fecha)
 
         ventas_qs, gastos_qs, dev_qs = scope_qs(
@@ -363,7 +445,7 @@ class ResumenMensualView(APIView):
         tienda_id = request.query_params.get("tienda_id")
 
         ventas_qs = Venta.objects.filter(estado="completada", created_at__year=anio, created_at__month=mes)
-        gastos_qs = Gasto.objects.filter(created_at__year=anio, created_at__month=mes)
+        gastos_qs = Gasto.objects.filter(fecha__year=anio, fecha__month=mes)
         dev_qs    = Devolucion.objects.filter(estado="procesada", created_at__year=anio, created_at__month=mes)
 
         ventas_qs, gastos_qs, dev_qs = scope_qs(
@@ -382,7 +464,7 @@ class ResumenMensualView(APIView):
             gastos_qs.values("categoria").annotate(total=Sum("monto")).order_by("-total")
         )
         gastos_por_dia = (
-            gastos_qs.annotate(dia=TruncDate("created_at", tzinfo=TZ))
+            gastos_qs.annotate(dia=F("fecha"))
             .values("dia").annotate(total=Sum("monto")).order_by("dia")
         )
         devoluciones_por_dia = (
@@ -434,7 +516,7 @@ class ResumenMensualView(APIView):
         v_ant = Venta.objects.filter(
             estado="completada", created_at__year=anio_ant, created_at__month=mes_ant
         )
-        g_ant = Gasto.objects.filter(created_at__year=anio_ant, created_at__month=mes_ant)
+        g_ant = Gasto.objects.filter(fecha__year=anio_ant, fecha__month=mes_ant)
         d_ant = Devolucion.objects.filter(
             estado="procesada", created_at__year=anio_ant, created_at__month=mes_ant
         )
@@ -542,7 +624,7 @@ class ResumenAnualView(APIView):
         tienda_id = request.query_params.get("tienda_id")
 
         ventas_qs = Venta.objects.filter(estado="completada", created_at__year=anio)
-        gastos_qs = Gasto.objects.filter(created_at__year=anio)
+        gastos_qs = Gasto.objects.filter(fecha__year=anio)
         dev_qs    = Devolucion.objects.filter(estado="procesada", created_at__year=anio)
 
         ventas_qs, gastos_qs, dev_qs = scope_qs(
@@ -560,7 +642,7 @@ class ResumenAnualView(APIView):
         }
         por_mes_gastos = {
             g["mes"].month: float(g["total"])
-            for g in gastos_qs.annotate(mes=TruncMonth("created_at", tzinfo=TZ))
+            for g in gastos_qs.annotate(mes=TruncMonth("fecha"))
             .values("mes").annotate(total=Sum("monto"))
         }
         por_mes_devoluciones = {
@@ -635,8 +717,8 @@ class ResumenRangoView(APIView):
             created_at__date__lte=fecha_fin,
         )
         gastos_qs = Gasto.objects.filter(
-            created_at__date__gte=fecha_ini,
-            created_at__date__lte=fecha_fin,
+            fecha__gte=fecha_ini,
+            fecha__lte=fecha_fin,
         )
         dev_qs = Devolucion.objects.filter(
             estado="procesada",
@@ -664,8 +746,8 @@ class ResumenRangoView(APIView):
             created_at__date__lte=prev_fin,
         )
         pg_qs = Gasto.objects.filter(
-            created_at__date__gte=prev_ini,
-            created_at__date__lte=prev_fin,
+            fecha__gte=prev_ini,
+            fecha__lte=prev_fin,
         )
         pd_qs = Devolucion.objects.filter(
             estado="procesada",
@@ -696,7 +778,7 @@ class ResumenRangoView(APIView):
             .order_by("dia")
         )
         gastos_por_dia = list(
-            gastos_qs.annotate(dia=TruncDate("created_at", tzinfo=TZ))
+            gastos_qs.annotate(dia=F("fecha"))
             .values("dia")
             .annotate(total=Sum("monto"))
             .order_by("dia")
@@ -917,7 +999,7 @@ class ResumenRangoView(APIView):
                 "separados":     _ab(tipo="abono_separado"),
                 "creditos":      _ab(tipo="abono_credito"),
                 "total":         _ab(),
-                "num_abonos":    abonos_qs.count(),
+                "num_abonos":    contar_pagos(abonos_qs),
             },
             # ── Rankings ───────────────────────────────────────
             "top_productos": [
@@ -967,7 +1049,7 @@ class GastosResumenRangoView(APIView):
         if err:
             return err
 
-        qs = Gasto.objects.filter(created_at__date__gte=fecha_ini, created_at__date__lte=fecha_fin)
+        qs = Gasto.objects.filter(fecha__gte=fecha_ini, fecha__lte=fecha_fin)
         qs = scope_qs(request, qs, tienda_id=tienda_id)
 
         if categoria: qs = qs.filter(categoria__iexact=categoria)
@@ -1031,8 +1113,8 @@ class EstadoResultadosView(APIView):
             created_at__date__lte=fecha_fin,
         )
         gastos_qs = Gasto.objects.filter(
-            created_at__date__gte=fecha_ini,
-            created_at__date__lte=fecha_fin,
+            fecha__gte=fecha_ini,
+            fecha__lte=fecha_fin,
         )
         detalles_qs = DetalleVenta.objects.filter(
             venta__estado="completada",
@@ -1175,7 +1257,7 @@ class ComparativoTiendasView(APIView):
             created_at__date__gte=fecha_ini, created_at__date__lte=fecha_fin,
         )
         gastos_qs = Gasto.objects.filter(
-            created_at__date__gte=fecha_ini, created_at__date__lte=fecha_fin,
+            fecha__gte=fecha_ini, fecha__lte=fecha_fin,
         )
         detalles_qs = DetalleVenta.objects.filter(
             venta__estado="completada",
@@ -1437,7 +1519,7 @@ class PuntoEquilibrioView(APIView):
             created_at__date__gte=fecha_ini, created_at__date__lte=fecha_fin,
         )
         gastos_qs = Gasto.objects.filter(
-            created_at__date__gte=fecha_ini, created_at__date__lte=fecha_fin,
+            fecha__gte=fecha_ini, fecha__lte=fecha_fin,
         )
         detalles_qs = DetalleVenta.objects.filter(
             venta__estado="completada",
@@ -2097,7 +2179,7 @@ class ExportarContabilidadView(APIView):
             created_at__date__gte=fecha_ini, created_at__date__lte=fecha_fin,
         )
         gastos_qs = Gasto.objects.filter(
-            created_at__date__gte=fecha_ini, created_at__date__lte=fecha_fin,
+            fecha__gte=fecha_ini, fecha__lte=fecha_fin,
         )
         detalles_qs = DetalleVenta.objects.filter(
             venta__estado="completada",

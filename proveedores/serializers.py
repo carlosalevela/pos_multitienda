@@ -23,6 +23,11 @@ def _resolver_categoria(nombre_cat: str, empresa):
 class ProveedorSerializer(serializers.ModelSerializer):
     empresa_nombre = serializers.CharField(
         source='empresa.nombre', read_only=True)
+    # Solo en la lista (anotados): órdenes, comprado y lo que se le debe.
+    n_ordenes      = serializers.IntegerField(read_only=True, default=None)
+    total_comprado = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True, default=None)
+    deuda          = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True, default=None)
+    deuda_vencida  = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True, default=None)
 
     class Meta:
         model  = Proveedor
@@ -31,7 +36,8 @@ class ProveedorSerializer(serializers.ModelSerializer):
             "email", "direccion", "ciudad",
             "empresa_id",
             "empresa_nombre",
-            "activo", "created_at"
+            "activo", "created_at",
+            "n_ordenes", "total_comprado", "deuda", "deuda_vencida",
         ]
         read_only_fields = ["id", "created_at"]
 
@@ -196,6 +202,19 @@ class CompraSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         tienda   = attrs.get("tienda")
         detalles = attrs.get("detalles", [])
+
+        # Contado o crédito: a crédito necesita la fecha para pagarle.
+        if attrs.get("a_credito"):
+            venc = attrs.get("fecha_vencimiento")
+            if not venc:
+                raise serializers.ValidationError(
+                    {"fecha_vencimiento": "Elige hasta cuándo hay plazo para pagarle."})
+            from django.utils import timezone as _tz
+            if venc < _tz.localdate():
+                raise serializers.ValidationError(
+                    {"fecha_vencimiento": "La fecha para pagar no puede ser pasada."})
+        else:
+            attrs["fecha_vencimiento"] = None
         if tienda is None and detalles:
             for d in detalles:
                 if not d.get("distribuciones"):

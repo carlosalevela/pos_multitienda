@@ -19,7 +19,7 @@ from core.permissions import (
     EsAdmin, EsAdminOSupervisor, EsAdminSupervisorOCajero,
     es_superadmin, get_empresa, scope_qs,
 )
-from devoluciones.models import Devolucion
+from devoluciones.models import Devolucion, REEMBOLSADO
 from productos.models import MovimientoInventario
 from ventas.models import DetalleVenta, PagoVenta, Venta
 
@@ -304,7 +304,7 @@ class ResumenDiarioView(APIView):
         total_devoluciones = dev_qs.aggregate(t=Sum("total_devuelto"))["t"]   or Decimal("0")
 
         por_metodo_raw = ventas_qs.values("metodo_pago").annotate(total=Sum("total"), cantidad=Count("id"))
-        dev_por_metodo = dev_qs.values("metodo_devolucion").annotate(total=Sum("total_devuelto"), cantidad=Count("id"))
+        dev_por_metodo = dev_qs.values("metodo_devolucion").annotate(total=Sum(REEMBOLSADO), cantidad=Count("id"))
 
         # Normaliza bono_efectivo → efectivo, bono_tarjeta → tarjeta, etc.
         def _norm(mp):
@@ -366,7 +366,7 @@ class ResumenDiarioView(APIView):
         mx_ef    = PagoVenta.objects.filter(venta__in=mixto_qs, metodo="efectivo").aggregate(t=Sum("monto"))["t"] or Decimal("0")
         mx_lg    = mixto_qs.exclude(id__in=ids_con).aggregate(t=Sum("total"))["t"] or Decimal("0")
         ventas_ef = ventas_ef_base + bono_ef + mx_ef + mx_lg
-        dev_ef    = dev_qs.filter(metodo_devolucion="efectivo").aggregate(t=Sum("total_devuelto"))["t"] or Decimal("0")
+        dev_ef    = dev_qs.filter(metodo_devolucion="efectivo").aggregate(t=Sum(REEMBOLSADO))["t"] or Decimal("0")
 
         abonos_ef_qs = MovimientoCaja.objects.filter(
             tipo__in=["abono_separado", "abono_credito"],
@@ -814,7 +814,8 @@ class ResumenRangoView(APIView):
 
         # ── Devoluciones desglosadas ───────────────────────────
         def _dev_sum(qs, **filters):
-            return float(qs.filter(**filters).aggregate(t=Sum("total_devuelto"))["t"] or 0)
+            # Por método: solo la plata que salió (sin lo abonado a deudas).
+            return float(qs.filter(**filters).aggregate(t=Sum(REEMBOLSADO))["t"] or 0)
 
         def _dif_sum(qs, **filters):
             return float(qs.filter(**filters).aggregate(t=Sum("diferencia"))["t"] or 0)
@@ -911,7 +912,7 @@ class ResumenRangoView(APIView):
         ventas_ef   = float(ventas_ef_base + bono_ef + mx_ef_r + mx_lg_r)
         gastos_ef   = float(gastos_qs.filter(metodo_pago="efectivo").aggregate(t=Sum("monto"))["t"] or 0)
         abonos_ef   = float(abonos_qs.filter(metodo_pago="efectivo").aggregate(t=Sum("monto"))["t"] or 0)
-        dev_ef      = float(dev_qs.filter(tipo="devolucion", metodo_devolucion="efectivo").aggregate(t=Sum("total_devuelto"))["t"] or 0)
+        dev_ef      = float(dev_qs.filter(tipo="devolucion", metodo_devolucion="efectivo").aggregate(t=Sum(REEMBOLSADO))["t"] or 0)
         efectivo_esp = ventas_ef + abonos_ef - gastos_ef - dev_ef
 
         # ── Cierres en el período ──────────────────────────────

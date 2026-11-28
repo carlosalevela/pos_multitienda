@@ -90,8 +90,10 @@ class CrearVentaView(APIView):
         if codigo_bono:
             from bonos.models import Bono, UsoBono
             try:
-                bono_obj = Bono.objects.select_for_update().get(
-                    codigo=str(codigo_bono).strip().upper())
+                bonos_qs = Bono.objects.select_for_update()
+                if not es_superadmin(request):
+                    bonos_qs = bonos_qs.filter(empresa=empresa)
+                bono_obj = bonos_qs.get(codigo=str(codigo_bono).strip().upper())
             except Bono.DoesNotExist:
                 return Response({'error': 'Código de bono no encontrado'}, status=400)
             if not bono_obj.esta_vigente:
@@ -268,6 +270,41 @@ class AnularVentaView(APIView):
             return Response(
                 {"error": "Esta venta ya está anulada."}, status=400)
 
+        # 1) Solo mientras su turno esté abierto. Anular una venta de un turno
+        #    cerrado cambiaba los reportes de ese día después del cierre.
+        if venta.sesion_caja_id and venta.sesion_caja.estado != "abierta":
+            return Response({"error": (
+                "El turno de esta venta ya se cerró: no se puede anular. "
+                "Si el cliente trae el producto, haz un cambio o una devolución.")}, status=400)
+
+        # 5) Con devoluciones o cambios vivos, anular sumaba el stock dos veces.
+        if Devolucion.objects.filter(venta=venta, estado="procesada").exists():
+            return Response({"error": (
+                "Esta venta tiene devoluciones o cambios. Cancélalos primero "
+                "y luego anula la venta.")}, status=400)
+
+        # 4) La venta de un bono: si ya se usó no se puede anular; si no,
+        #    el bono se cancela con ella.
+        from bonos.models import Bono, UsoBono
+        bono_vendido = Bono.objects.select_for_update().filter(venta_origen=venta).first()
+        if bono_vendido is not None:
+            if bono_vendido.usos.exists() or bono_vendido.saldo < bono_vendido.valor_original:
+                return Response({"error": (
+                    f"El bono {bono_vendido.codigo} de esta venta ya se usó: "
+                    "no se puede anular.")}, status=400)
+            bono_vendido.saldo = Decimal("0")
+            bono_vendido.estado = "cancelado"
+            bono_vendido.save(update_fields=["saldo", "estado"])
+
+        # 2) Venta pagada con bono: el bono recupera lo que se usó.
+        for uso in UsoBono.objects.select_for_update().filter(venta=venta).select_related("bono"):
+            b = uso.bono
+            b.saldo += uso.monto_usado
+            if b.estado == "redimido":
+                b.estado = "activo"
+            b.save(update_fields=["saldo", "estado"])
+            uso.delete()
+
         empleado_obj = request.user
         for detalle in venta.detalles.select_related("producto"):
             Inventario.objects.get_or_create(
@@ -291,7 +328,8 @@ class AnularVentaView(APIView):
         venta.save()
 
         return Response({
-            "detail":        f"Venta {venta.numero_factura} anulada. Stock restaurado.",
+            "detail":        f"Venta {venta.numero_factura} anulada. Stock restaurado."
+                             + (f" El bono {bono_vendido.codigo} quedó cancelado." if bono_vendido else ""),
             "total_anulado": float(venta.total),
         })
 
@@ -354,6 +392,10 @@ class VentaDisponibleDevolucionView(APIView):
             "total":           float(venta.total),
             "productos":       productos,
             "todos_devueltos": len(productos) == 0,
+            # Para avisar en la app que lo devuelto abona primero a la deuda.
+            "a_credito":       bool(venta.a_credito),
+            "saldo_pendiente": float(max(venta.saldo_pendiente, 0)) if venta.a_credito else 0.0,
+            "cliente_nombre":  str(venta.cliente) if venta.cliente_id else "Consumidor Final",
         })
 
 

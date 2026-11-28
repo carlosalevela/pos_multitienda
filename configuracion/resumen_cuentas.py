@@ -7,6 +7,7 @@ solo ventas y abonos, asi que los cambios cobrados por Nequi no aparecian
 y el bloque "INGRESOS POR CUENTA" del cierre mostraba menos de lo que
 realmente habia entrado.
 """
+from devoluciones.models import REEMBOLSADO
 
 from django.db.models import Sum
 from django.utils import timezone
@@ -27,7 +28,6 @@ def totales_por_cuenta(tienda, sesion=None):
       - devoluciones no-efectivo
     """
     from ventas.models import Venta
-    from caja.models import MovimientoCaja
     from devoluciones.models import Devolucion
 
     tot = {}
@@ -47,14 +47,17 @@ def totales_por_cuenta(tienda, sesion=None):
         add(r["cuenta_destino_id"], r["t"])
 
     # ── Abonos de separado no-efectivo ────────────────────
-    qa = MovimientoCaja.objects.filter(
-        sesion__tienda=tienda,
-        tipo="abono_separado",
+    # Se leen del abono mismo y no del movimiento de caja: una transferencia
+    # puede llegar sin caja abierta y igual entró a la cuenta.
+    from clientes.models import AbonoSeparado
+    qa = AbonoSeparado.objects.filter(
+        separado__tienda=tienda,
         cuenta_bancaria__isnull=False,
         metodo_pago__in=["tarjeta", "transferencia"],
     )
     if sesion is not None:
-        qa = qa.filter(sesion=sesion)
+        cierre_a = sesion.fecha_cierre or timezone.now()
+        qa = qa.filter(created_at__gte=sesion.fecha_apertura, created_at__lte=cierre_a)
     for r in qa.values("cuenta_bancaria_id").annotate(t=Sum("monto")):
         add(r["cuenta_bancaria_id"], r["t"])
 
@@ -81,9 +84,9 @@ def totales_por_cuenta(tienda, sesion=None):
 
     # Devolucion pura pagada por cuenta: sale plata.
     for r in (qd.filter(tipo="devolucion")
-                .exclude(metodo_devolucion="efectivo")
+                .exclude(metodo_devolucion__in=["efectivo", "nota_credito"])
                 .values("cuenta_destino_id")
-                .annotate(t=Sum("total_devuelto"))):
+                .annotate(t=Sum(REEMBOLSADO))):
         add(r["cuenta_destino_id"], -float(r["t"] or 0))
 
     return tot

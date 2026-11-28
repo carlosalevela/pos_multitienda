@@ -9,6 +9,8 @@ _API_URL        = "https://graph.facebook.com/v25.0/{phone_number_id}/messages"
 _MEDIA_URL      = "https://graph.facebook.com/v25.0/{phone_number_id}/media"
 _TEMPLATE_NAME  = "cierre_turno_v2"
 _TEMPLATE_V3    = "cierre_turno_v3"
+_TEMPLATE_V4    = "cierre_turno_v4"
+_TEMPLATE_V5    = "cierre_turno_v5"
 _TEMPLATE_LANG  = "es_CO"
 
 
@@ -178,6 +180,250 @@ def _construir_parametros_v3(datos: dict) -> list[str]:
         dif_str,                                    # {{11}}
         _fmt(entregar),                             # {{12}}
     ]
+
+
+# ── Cierre de turno v4 ────────────────────────────────────
+
+_MESES = ["", "Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
+_CORTO = {"efectivo": "Ef", "tarjeta": "Tarj", "transferencia": "Transf"}
+_SOLO = {"efectivo": "en efectivo", "tarjeta": "con tarjeta", "transferencia": "por transferencia"}
+
+
+def _por_metodo(d: dict) -> str:
+    """'$180.000 (Ef $120.000 · Transf $60.000)', o '$45.000 en efectivo' si
+    fue con un solo método."""
+    usados = [(m, d.get(m) or 0) for m in ("efectivo", "tarjeta", "transferencia") if d.get(m)]
+    otros = d.get("otros") or 0
+    total = sum(v for _, v in usados) + otros
+    if not total:
+        return "$0"
+    if len(usados) == 1 and not otros:
+        return f"{_fmt(total)} {_SOLO[usados[0][0]]}"
+    detalle = [f"{_CORTO[m]} {_fmt(v)}" for m, v in usados]
+    if otros:
+        detalle.append(f"otros {_fmt(otros)}")
+    return f"{_fmt(total)} ({' · '.join(detalle)})"
+
+
+def construir_parametros_v4(d: dict) -> list[str]:
+    """
+    Plantilla cierre_turno_v4 (20 params), desde caja.desglose_turno:
+      {{1}} tienda  {{2}} fecha
+      {{3}} total ventas  {{4}} efectivo  {{5}} tarjeta  {{6}} transferencia
+      {{7}} bonos  {{8}} a crédito
+      {{9}} ingreso de separados  {{10}} abonos a separados  {{11}} abonos a créditos
+      {{12}} gastos  {{13}} devoluciones
+      {{14}} base  {{15}} entró ef  {{16}} salió ef  {{17}} debía haber
+      {{18}} contado  {{19}} resultado  {{20}} efectivo a entregar
+    """
+    v, c = d["ventas"], d["cuadre"]
+    f = d["fecha"]
+    fecha = f"{f.day} {_MESES[f.month]} {f.year}, {f.hour:02d}:{f.minute:02d}"
+    n = v["cantidad"]
+    ventas = f"{_fmt(v['total'])} ({n} venta{'s' if n != 1 else ''})"
+
+    devs = d["devoluciones"]
+    neto_dev = sum(devs.get(m) or 0 for m in ("efectivo", "tarjeta", "transferencia"))
+    if neto_dev < 0:
+        dev_txt = f"cambios cobrados {_fmt(-neto_dev)}"
+    elif neto_dev == 0:
+        dev_txt = "$0" if not devs.get("cantidad") else "$0 (cambios exactos)"
+    else:
+        dev_txt = _por_metodo({m: max(devs.get(m) or 0, 0) for m in ("efectivo", "tarjeta", "transferencia")})
+
+    dif = c["diferencia"]
+    if dif == 0:
+        resultado = "✅ CUADRE OK"
+    elif dif < 0:
+        resultado = f"❌ FALTANTE {_fmt(-dif)}"
+    else:
+        resultado = f"⚠️ SOBRANTE {_fmt(dif)}"
+
+    return [
+        d["tienda"] or "—",                      # {{1}}
+        fecha,                                    # {{2}}
+        ventas,                                   # {{3}}
+        _fmt(v["efectivo"]),                      # {{4}}
+        _fmt(v["tarjeta"]),                       # {{5}}
+        _fmt(v["transferencia"]),                 # {{6}}
+        _fmt(v["bono"]),                          # {{7}}
+        _fmt(v["credito"]),                       # {{8}}
+        _por_metodo(d["ingresos_separados"]),     # {{9}}
+        _por_metodo(d["abonos_separados"]),       # {{10}}
+        _por_metodo(d["abonos_credito"]),         # {{11}}
+        _por_metodo(d["gastos"]),                 # {{12}}
+        dev_txt,                                  # {{13}}
+        _fmt(c["base"]),                          # {{14}}
+        _fmt(c["entro"]),                         # {{15}}
+        _fmt(c["salio"]),                         # {{16}}
+        _fmt(c["debia"]),                         # {{17}}
+        _fmt(c["contado"]),                       # {{18}}
+        resultado,                                # {{19}}
+        _fmt(c["entregar"]),                      # {{20}}
+    ]
+
+
+def construir_parametros_v5(d: dict) -> list[str]:
+    """
+    Plantilla cierre_turno_v5 (19 params). Sin crédito (no se fía) ni
+    devoluciones (no se devuelve plata); sí lo que el cliente pagó de más en
+    un cambio, y la venta de bonos aparte de las ventas de productos. Si algún
+    día hay una venta a crédito o se devuelve plata, se anota en el total o
+    en los gastos para que nada quede por fuera:
+      {{1}} tienda  {{2}} fecha
+      {{3}} ventas de productos  {{4}} efectivo  {{5}} tarjeta  {{6}} transferencia
+      {{7}} pagado con bonos
+      {{8}} ingreso de separados  {{9}} abonos a separados  {{10}} venta de bonos
+      {{11}} cobrado en cambios
+      {{12}} gastos
+      {{13}} base  {{14}} entró ef  {{15}} salió ef  {{16}} debía haber
+      {{17}} contado  {{18}} resultado  {{19}} efectivo a entregar
+    """
+    l = construir_parametros_v4(d)
+    v = d["ventas"]
+    n = v["cantidad"]
+    ventas = l[2]
+    if v["credito"]:
+        ventas = f"{_fmt(v['total'])} ({n} venta{'s' if n != 1 else ''}, {_fmt(v['credito'])} a crédito)"
+
+    gastos = _por_metodo(d["gastos"])
+    devuelto = sum((d.get("plata_devuelta") or {}).values())
+    if devuelto:
+        gastos = f"{gastos} · devoluciones {_fmt(devuelto)}"
+
+    return [
+        l[0], l[1], ventas, l[3], l[4], l[5], l[6],     # tienda, fecha, ventas, ef, tarj, transf, bonos
+        _por_metodo(d["ingresos_separados"]),            # {{8}}
+        _por_metodo(d["abonos_separados"]),              # {{9}}
+        _por_metodo(d.get("bonos_vendidos") or {}),      # {{10}}
+        _por_metodo(d.get("cambios_cobrados") or {}),    # {{11}}
+        gastos,                                          # {{12}}
+        *l[13:],                                         # base … efectivo a entregar
+    ]
+
+
+def construir_parametros_v4_19(d: dict) -> list[str]:
+    """
+    La v4 que se mandó a Meta primero (19 params): igual a la de 20 pero con
+    ingreso y abonos de separados juntos en "Abonos a separados".
+    """
+    juntos = {m: (d["ingresos_separados"].get(m) or 0) + (d["abonos_separados"].get(m) or 0)
+              for m in ("efectivo", "tarjeta", "transferencia")}
+    l = construir_parametros_v4(d)
+    return l[:8] + [_por_metodo(juntos)] + l[10:]
+
+
+def construir_parametros_v4_corta(d: dict) -> list[str]:
+    """
+    Versión corta de cierre_turno_v4 (14 params), por si Meta no acepta la de 20:
+      {{1}} tienda · fecha  {{2}} total ventas
+      {{3}} efectivo  {{4}} tarjeta  {{5}} transferencia  {{6}} bonos y a crédito
+      {{7}} ingreso de separados  {{8}} abonos a separados  {{9}} abonos a créditos
+      {{10}} gastos  {{11}} devoluciones
+      {{12}} cuenta del efectivo  {{13}} contado y resultado  {{14}} efectivo a entregar
+    """
+    l = construir_parametros_v4(d)
+    (tienda, fecha, ventas, ef, tar, tra, bono, cred, ing_sep, ab_sep, ab_cre, gastos, devs,
+     base, entro, salio, debia, contado, resultado, entregar) = l
+    return [
+        f"{tienda} · {fecha}",
+        ventas, ef, tar, tra,
+        f"Bonos {bono} · Crédito {cred}",
+        ing_sep, ab_sep, ab_cre, gastos, devs,
+        f"Base {base} + entró {entro} − salió {salio} = {debia}",
+        f"{contado} · {resultado}",
+        entregar,
+    ]
+
+
+# Meta: 132001 = la plantilla no existe (aún sin aprobar); 132000 = no coincide
+# el número de variables (se aprobó la versión corta). Con 132000 se prueba la
+# de 13; si la v4 no está, se manda la v3 para que el jefe no se quede sin aviso.
+_NO_EXISTE = 132001
+_OTRO_NUMERO = 132000
+_CODIGOS_SIN_PLANTILLA = {_OTRO_NUMERO, _NO_EXISTE}
+
+
+def _post_template(token, phone_number_id, numero, body_params, template_name):
+    """Envía y devuelve (ok, codigo_error)."""
+    url = _API_URL.format(phone_number_id=phone_number_id)
+    payload = {
+        "messaging_product": "whatsapp",
+        "to": numero,
+        "type": "template",
+        "template": {
+            "name": template_name,
+            "language": {"code": _TEMPLATE_LANG},
+            "components": [{"type": "body",
+                            "parameters": [{"type": "text", "text": p} for p in body_params]}],
+        },
+    }
+    try:
+        r = requests.post(url, json=payload, timeout=10,
+                          headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        logger.warning("WA [%s] -> %s: %s %s", template_name, numero, r.status_code, r.text[:200])
+        if r.ok:
+            return True, None
+        try:
+            codigo = r.json().get("error", {}).get("code")
+        except ValueError:
+            codigo = None
+        return False, codigo
+    except Exception as exc:
+        logger.error("Error enviando WhatsApp a %s: %s", numero, exc)
+        return False, None
+
+
+def enviar_cierre_turno_v4(empresa_id: int, tienda_id: int, desglose: dict, datos_v3: dict):
+    """
+    Envía el cierre con la plantilla cierre_turno_v4. Si Meta todavía no la
+    tiene aprobada, manda la v3 con [datos_v3]. En un hilo para no demorar.
+    """
+    from .models import WhatsAppConfig, WhatsAppDestinatario
+
+    try:
+        cfg = WhatsAppConfig.objects.get(empresa_id=empresa_id, activo=True)
+    except WhatsAppConfig.DoesNotExist:
+        logger.warning("WA: no hay WhatsAppConfig para empresa_id=%s", empresa_id)
+        return
+
+    destinatarios = [
+        d for d in WhatsAppDestinatario.objects.filter(empresa_id=empresa_id, activo=True)
+        if not d.tiendas.exists() or d.tiendas.filter(id=tienda_id).exists()
+    ]
+    if not destinatarios:
+        logger.warning("WA v4: sin destinatarios para tienda_id=%s", tienda_id)
+        return
+
+    params_v3 = _construir_parametros_v3(datos_v3)
+
+    def _enviar_todos():
+        # Se prueba cada versión de la v4 hasta que Meta acepte una; la que
+        # funcionó con el primero se usa para los demás.
+        opciones = [
+            (construir_parametros_v5(desglose), _TEMPLATE_V5),      # sin crédito
+            (construir_parametros_v4_19(desglose), _TEMPLATE_V4),   # la v4 enviada a Meta
+            (construir_parametros_v4(desglose), _TEMPLATE_V4),      # v4 con ingreso de separados
+            (construir_parametros_v4_corta(desglose), _TEMPLATE_V4),
+            (params_v3, _TEMPLATE_V3),
+        ]
+        for d in destinatarios:
+            i = 0
+            while i < len(opciones):
+                params, plantilla = opciones[i]
+                ok, codigo = _post_template(cfg.token, cfg.phone_number_id, d.numero, params, plantilla)
+                if ok or codigo not in _CODIGOS_SIN_PLANTILLA or plantilla == _TEMPLATE_V3:
+                    opciones = opciones[i:]
+                    break
+                if codigo == _NO_EXISTE:
+                    # Esa plantilla no está aprobada: fuera todas sus versiones.
+                    logger.warning("WA: %s no existe todavía; se prueba la siguiente", plantilla)
+                    opciones = opciones[:i] + [o for o in opciones[i:] if o[1] != plantilla]
+                else:
+                    logger.warning("WA: %s con %d variables no coincide; se prueba otra", plantilla, len(params))
+                    i += 1
+
+    threading.Thread(target=_enviar_todos, daemon=False).start()
 
 
 def enviar_cierre_turno_v3(empresa_id: int, tienda_id: int, datos: dict):

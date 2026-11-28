@@ -13,7 +13,7 @@ from rest_framework.views import APIView
 from bonos.models import Bono
 from contabilidad.models import Gasto
 from core.permissions import EsAdminOSupervisor, es_superadmin, get_empresa
-from devoluciones.models import Devolucion
+from devoluciones.models import Devolucion, REEMBOLSADO
 from ventas.models import PagoVenta, Venta
 
 from .models import SesionCaja, contar_pagos
@@ -148,7 +148,7 @@ class CerrarCajaView(APIView):
             created_at__gte=sesion.fecha_apertura,
             created_at__lte=timezone.now(),
         )
-        dev_efectivo     = base_d.filter(tipo="devolucion", metodo_devolucion="efectivo").aggregate(t=Sum("total_devuelto"))["t"] or Decimal("0")
+        dev_efectivo     = base_d.filter(tipo="devolucion", metodo_devolucion="efectivo").aggregate(t=Sum(REEMBOLSADO))["t"] or Decimal("0")
         cambios_cobrar   = base_d.filter(tipo="cambio", tipo_diferencia="cobrar",   metodo_pago_diferencia="efectivo").aggregate(t=Sum("diferencia"))["t"] or Decimal("0")
         cambios_devolver = base_d.filter(tipo="cambio", tipo_diferencia="devolver", metodo_pago_diferencia="efectivo").aggregate(t=Sum("diferencia"))["t"] or Decimal("0")
         neto_dev_efectivo = dev_efectivo + cambios_devolver - cambios_cobrar
@@ -379,7 +379,7 @@ class ResumenCierreView(APIView):
         cs_efectivo     = agg(base_cs.filter(metodo_pago="efectivo"))
         im_efectivo     = agg(base_im.filter(metodo_pago="efectivo"))
 
-        dev_efectivo       = dsum(base_d.filter(tipo="devolucion", metodo_devolucion="efectivo"))
+        dev_efectivo       = base_d.filter(tipo="devolucion", metodo_devolucion="efectivo").aggregate(t=Sum(REEMBOLSADO))["t"] or Decimal("0")
         cambios_cobrar     = ddsum(base_d.filter(tipo="cambio", tipo_diferencia="cobrar",   metodo_pago_diferencia="efectivo"))
         cambios_devolver   = ddsum(base_d.filter(tipo="cambio", tipo_diferencia="devolver", metodo_pago_diferencia="efectivo"))
         cambios_cobrar_tar = ddsum(base_d.filter(tipo="cambio", tipo_diferencia="cobrar",   metodo_pago_diferencia="tarjeta"))
@@ -869,8 +869,9 @@ class EnviarPdfWhatsAppView(APIView):
 
         from configuracion.whatsapp_service import (
             enviar_pdf_cierre_template,
-            enviar_cierre_turno_v3,
+            enviar_cierre_turno_v4,
         )
+        from .desglose_turno import desglose_turno
 
         # 1 — PDF
         resultado = enviar_pdf_cierre_template(
@@ -930,10 +931,11 @@ class EnviarPdfWhatsAppView(APIView):
                 venta_origen__sesion_caja=sesion
             ).aggregate(t=Sum("valor_original"))["t"] or Decimal("0")
 
-            enviar_cierre_turno_v3(
+            enviar_cierre_turno_v4(
                 empresa_id=sesion.tienda.empresa_id,
                 tienda_id=sesion.tienda_id,
-                datos={
+                desglose=desglose_turno(sesion),
+                datos_v3={
                     "tienda_nombre":      sesion.tienda.nombre,
                     "colaborador_nombre": _nombre_emp,
                     "fecha_cierre":       _fecha_str,
@@ -963,7 +965,7 @@ class EnviarPdfWhatsAppView(APIView):
             )
         except Exception as _exc:
             import logging as _log
-            _log.getLogger(__name__).error("WA cierre_turno_v3 error: %s", _exc)
+            _log.getLogger(__name__).error("WA cierre_turno error: %s", _exc)
 
         return Response({
             "success":  resultado["enviados"] > 0,

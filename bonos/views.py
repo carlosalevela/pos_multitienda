@@ -6,7 +6,18 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core.permissions import es_superadmin, get_empresa
+
 from .models import Bono, UsoBono
+
+
+def _bonos(request):
+    """Solo los bonos de la empresa del usuario. Antes se buscaban solo por
+    código y un bono de una empresa servía en otra."""
+    qs = Bono.objects.all()
+    if es_superadmin(request):
+        return qs
+    return qs.filter(empresa=get_empresa(request))
 from .serializers import (
     BonoListSerializer,
     BonoSerializer,
@@ -42,6 +53,27 @@ class BonoVenderView(APIView):
                 {'error': 'empresa_id, tienda_id y valor son requeridos'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        # La tienda tiene que ser de la empresa del usuario.
+        from tiendas.models import Tienda
+        from caja.models import SesionCaja
+        tiendas = Tienda.objects.filter(pk=tienda_id)
+        if not es_superadmin(request):
+            tiendas = tiendas.filter(empresa=get_empresa(request))
+        tienda = tiendas.first()
+        if tienda is None:
+            return Response({'error': 'Tienda no encontrada.'}, status=status.HTTP_404_NOT_FOUND)
+        empresa_id = tienda.empresa_id
+
+        # La plata del bono entra a la caja abierta de esa tienda. Antes, sin
+        # caja, el bono se creaba y esa plata no quedaba en ningún cierre.
+        sesion = SesionCaja.objects.filter(tienda=tienda, estado='abierta').first()
+        if sesion is None:
+            return Response(
+                {'error': f'{tienda.nombre} no tiene la caja abierta. Ábrela para vender bonos.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        sesion_caja_id = sesion.id
 
         try:
             valor_dec = Decimal(str(valor))
@@ -116,7 +148,7 @@ class BonoValidarView(APIView):
 
         codigo = serializer.validated_data['codigo'].strip().upper()
         try:
-            bono = Bono.objects.get(codigo=codigo)
+            bono = _bonos(request).get(codigo=codigo)
         except Bono.DoesNotExist:
             return Response(
                 {'error': 'Código de bono no encontrado'},
@@ -143,7 +175,7 @@ class BonoRedimirView(APIView):
         tienda_id = serializer.validated_data['tienda_id']
 
         try:
-            bono = Bono.objects.select_for_update().get(codigo=codigo)
+            bono = _bonos(request).select_for_update().get(codigo=codigo)
         except Bono.DoesNotExist:
             return Response(
                 {'error': 'Código de bono no encontrado'},
@@ -194,7 +226,7 @@ class BonoListView(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        qs         = Bono.objects.select_related('tienda_origen')
+        qs         = _bonos(self.request).select_related('tienda_origen', 'cliente')
         empresa_id = self.request.query_params.get('empresa_id')
         tienda_id  = self.request.query_params.get('tienda_id')
         estado     = self.request.query_params.get('estado')
@@ -214,7 +246,7 @@ class BonoDetailView(generics.RetrieveAPIView):
     lookup_field       = 'codigo'
 
     def get_queryset(self):
-        return Bono.objects.prefetch_related('usos__tienda')
+        return _bonos(self.request).prefetch_related('usos__tienda')
 
 
 class BonoCancelarView(APIView):
@@ -222,16 +254,15 @@ class BonoCancelarView(APIView):
 
     @transaction.atomic
     def patch(self, request, codigo):
-        rol = getattr(request.user, 'perfil', None)
-        rol_nombre = getattr(rol, 'rol', '') if rol else ''
-        if rol_nombre not in ('admin', 'superadmin'):
+        # Antes leía request.user.perfil (no existe) y siempre negaba.
+        if getattr(request.user, 'rol', '') not in ('admin', 'superadmin'):
             return Response(
                 {'error': 'Solo admin o superadmin pueden cancelar bonos'},
                 status=status.HTTP_403_FORBIDDEN,
             )
 
         try:
-            bono = Bono.objects.select_for_update().get(codigo=codigo.upper())
+            bono = _bonos(request).select_for_update().get(codigo=codigo.upper())
         except Bono.DoesNotExist:
             return Response({'error': 'Bono no encontrado'}, status=status.HTTP_404_NOT_FOUND)
 

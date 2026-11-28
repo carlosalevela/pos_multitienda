@@ -86,6 +86,18 @@ class Separado(models.Model):
     estado          = models.CharField(max_length=15, choices=ESTADO_CHOICES, default="activo")
     created_at      = models.DateTimeField(auto_now_add=True)
 
+    # Cuándo se llevó el producto (solo separados pagados).
+    entregado_at    = models.DateTimeField(null=True, blank=True)
+    entregado_por   = models.ForeignKey(
+        "usuarios.Empleado", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="separados_entregados")
+    # Al cancelar no se devuelve plata: lo abonado queda como bono a nombre
+    # del cliente para usarlo en otra compra.
+    bono_saldo_favor = models.OneToOneField(
+        "bonos.Bono", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="separado_origen")
+    motivo_cancelacion = models.CharField(max_length=200, blank=True, default="")
+
     class Meta:
         db_table = "separados"
 

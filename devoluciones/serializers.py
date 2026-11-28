@@ -6,14 +6,18 @@ from .models import Devolucion, DetalleDevolucion, DetalleReemplazo
 
 class DetalleDevolucionSerializer(serializers.ModelSerializer):
     producto_nombre = serializers.CharField(source="producto.nombre", read_only=True)
+    # "bueno" → vuelve al stock para vender; "danado" → a averías. Sin el
+    # dato (apps viejas) va a averías, como siempre.
+    estado = serializers.ChoiceField(choices=["bueno", "danado"], required=False, write_only=True)
 
     class Meta:
         model = DetalleDevolucion
         fields = [
             "id", "producto", "producto_nombre",
             "cantidad", "precio_unitario", "subtotal", "motivo",
+            "estado", "a_averias",
         ]
-        read_only_fields = ["id", "subtotal"]
+        read_only_fields = ["id", "subtotal", "a_averias"]
 
     def validate_cantidad(self, value):
         if value <= 0:
@@ -34,6 +38,7 @@ class DetalleDevolucionSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         attrs["subtotal"] = attrs["cantidad"] * attrs["precio_unitario"]
+        attrs["a_averias"] = attrs.pop("estado", "danado") != "bueno"
         return attrs
 
 
@@ -80,6 +85,7 @@ class DevolucionSerializer(serializers.ModelSerializer):
             "cuenta_destino_nombre",
             "monto_recibido",
             "cambio_entregado",
+            "abonado_credito",
             "estado", "observaciones", "motivo_cambio",
             "created_at", "detalles", "reemplazos",
         ]
@@ -90,7 +96,7 @@ class DevolucionSerializer(serializers.ModelSerializer):
             "diferencia", "total_reemplazo",
             "tipo_diferencia", "metodo_pago_diferencia",
             "monto_recibido", "cambio_entregado",
-            "cuenta_destino_nombre",
+            "cuenta_destino_nombre", "abonado_credito",
         ]
 
     def get_empleado_nombre(self, obj):

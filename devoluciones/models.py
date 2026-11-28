@@ -111,6 +111,10 @@ class Devolucion(models.Model):
         null=True,
         blank=True,
     )
+    # Parte de lo devuelto que abonó a la deuda de una venta a crédito (no
+    # salió plata). Lo que sale de la caja o de la cuenta es
+    # total_devuelto − abonado_credito.
+    abonado_credito = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     cambio_entregado = models.DecimalField(
         max_digits=12,
         decimal_places=2,
@@ -144,6 +148,8 @@ class DetalleDevolucion(models.Model):
     precio_unitario = models.DecimalField(max_digits=12, decimal_places=2)
     subtotal = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     motivo = models.CharField(max_length=200, blank=True, default="")
+    # True: va a averías (dañado). False: vuelve al stock para vender.
+    a_averias = models.BooleanField(default=True)
 
     def save(self, *args, **kwargs):
         self.subtotal = self.cantidad * self.precio_unitario
@@ -173,3 +179,9 @@ class DetalleReemplazo(models.Model):
 
     def __str__(self):
         return f"{self.devolucion} - reemplazo {self.producto.nombre}"
+
+# Lo que de verdad salió en plata en una devolución (sin lo que abonó a la
+# deuda de una venta a crédito). Para sumar por método de pago.
+from django.db.models import DecimalField as _DecimalField, ExpressionWrapper as _EW, F as _F  # noqa: E402
+REEMBOLSADO = _EW(_F("total_devuelto") - _F("abonado_credito"),
+                  output_field=_DecimalField(max_digits=12, decimal_places=2))

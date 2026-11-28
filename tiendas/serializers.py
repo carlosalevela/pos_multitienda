@@ -30,7 +30,9 @@ class TiendaSerializer(serializers.ModelSerializer):
         ]
 
     def get_total_empleados(self, obj):
-        return obj.empleados.filter(activo=True).count()
+        # La lista lo trae contado en la misma consulta (n_empleados).
+        n = getattr(obj, "n_empleados", None)
+        return n if n is not None else obj.empleados.filter(activo=True).count()
 
 
 class TiendaSimpleSerializer(serializers.ModelSerializer):

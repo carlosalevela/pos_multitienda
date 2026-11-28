@@ -23,17 +23,77 @@ def _get_empleado(request):
     return request.user
 
 
+def _cuenta_valida(cuenta_id, tienda, etiqueta="La cuenta"):
+    """La cuenta tiene que ser de la empresa y de esa tienda (o de todas),
+    y estar activa. Antes se aceptaba cualquier id, aun de otra empresa."""
+    if not cuenta_id:
+        return None
+    from configuracion.models import CuentaBancaria
+    try:
+        cid = int(cuenta_id)
+    except (TypeError, ValueError):
+        raise ValidationError({"error": f"{etiqueta} elegida no es válida."})
+    cuenta = CuentaBancaria.objects.filter(
+        Q(tienda=tienda) | Q(tienda__isnull=True),
+        pk=cid, empresa_id=tienda.empresa_id, activo=True).first()
+    if cuenta is None:
+        raise ValidationError({"error": f"{etiqueta} elegida no es de esta tienda."})
+    return cuenta.id
+
+
+def _caja_para_efectivo(tienda):
+    """El efectivo entra al cajón: sin caja abierta no queda en ningún
+    cuadre y la plata 'desaparece' del cierre."""
+    sesion = SesionCaja.objects.filter(tienda=tienda, estado="abierta").first()
+    if sesion is None:
+        raise ValidationError({"error": (
+            f"{tienda.nombre} no tiene la caja abierta. Ábrela para recibir "
+            "efectivo, o registra el abono por transferencia o tarjeta.")})
+    return sesion
+
+
 # ── Clientes ──────────────────────────────────────────────
+
+def saldos_de_clientes(ids):
+    """{cliente_id: {saldo_separados, separados_activos, proximo_vencimiento,
+    saldo_credito}} para los clientes dados."""
+    from django.db.models import Count, Min
+    from django.db.models.functions import Coalesce
+    from ventas.models import Venta
+    if not ids:
+        return {}
+    r = {i: {"saldo_separados": Decimal("0"), "separados_activos": 0,
+             "proximo_vencimiento": None, "saldo_credito": Decimal("0")} for i in ids}
+    seps = (Separado.objects.filter(cliente_id__in=ids, estado="activo")
+            .values("cliente_id")
+            .annotate(saldo=Sum("saldo_pendiente"), n=Count("id"), vence=Min("fecha_limite")))
+    for x in seps:
+        d = r[x["cliente_id"]]
+        d["saldo_separados"] = x["saldo"] or Decimal("0")
+        d["separados_activos"] = x["n"]
+        d["proximo_vencimiento"] = x["vence"]
+    ventas = (Venta.objects.filter(cliente_id__in=ids, a_credito=True, estado="completada")
+              .annotate(pagado=Coalesce(Sum("pagos__monto"), Decimal("0")))
+              .values_list("cliente_id", "total", "pagado"))
+    for cid, total, pagado in ventas:
+        saldo = Decimal(str(total)) - Decimal(str(pagado))
+        if saldo > 0:
+            r[cid]["saldo_credito"] += saldo
+    return r
+
 class ClienteListCreateView(generics.ListCreateAPIView):
     serializer_class   = ClienteSerializer
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        qs = scope_qs(
-            self.request,
-            Cliente.objects.filter(activo=True),
-            campo_empresa="empresa",
-        )
+        # ?estado=activos (por defecto) | inactivos | todos
+        estado = self.request.query_params.get("estado", "activos")
+        base = Cliente.objects.all()
+        if estado == "inactivos":
+            base = base.filter(activo=False)
+        elif estado != "todos":
+            base = base.filter(activo=True)
+        qs = scope_qs(self.request, base, campo_empresa="empresa")
 
         tienda_id = self.request.query_params.get("tienda_id")
         if tienda_id:
@@ -59,6 +119,15 @@ class ClienteListCreateView(generics.ListCreateAPIView):
                     .order_by('-umbral_min')
                 )
         return context
+
+    def list(self, request, *args, **kwargs):
+        # Lo que debe cada cliente (separados activos + ventas a crédito),
+        # en dos consultas para toda la lista: así la app puede filtrar y
+        # ordenar por deuda sin abrir cliente por cliente.
+        clientes = list(self.filter_queryset(self.get_queryset()))
+        contexto = self.get_serializer_context()
+        contexto['saldos'] = saldos_de_clientes([c.id for c in clientes])
+        return Response(self.get_serializer_class()(clientes, many=True, context=contexto).data)
 
     def perform_create(self, serializer):
         if es_superadmin(self.request):
@@ -131,8 +200,8 @@ class SeparadoListCreateView(generics.ListCreateAPIView):
         qs = scope_qs(
             self.request,
             Separado.objects.select_related(
-                "cliente", "tienda", "empleado"
-            ).prefetch_related("detalles", "abonos"),
+                "cliente", "tienda", "empleado", "entregado_por", "bono_saldo_favor"
+            ).prefetch_related("detalles__producto", "abonos__empleado", "abonos__cuenta_bancaria"),
         )
 
         tienda_id      = self.request.query_params.get("tienda_id")
@@ -158,6 +227,30 @@ class SeparadoListCreateView(generics.ListCreateAPIView):
 
         tienda   = serializer.validated_data['tienda']
         detalles = serializer.validated_data['detalles']
+
+        # ── Abono inicial: se valida antes de reservar nada ──
+        abono_inicial = request.data.get('abono_inicial')
+        metodo_pago   = request.data.get('metodo_pago') or 'efectivo'
+        monto_inicial = Decimal('0')
+        if abono_inicial not in (None, ''):
+            try:
+                monto_inicial = Decimal(str(abono_inicial))
+            except InvalidOperation:
+                raise ValidationError(
+                    {"abono_inicial": "El monto del abono inicial no es válido."})
+            if monto_inicial < 0:
+                raise ValidationError(
+                    {"abono_inicial": "El abono inicial no puede ser negativo."})
+        cuenta_destino_id = None
+        if monto_inicial > 0:
+            if metodo_pago not in {m[0] for m in MovimientoCaja.METODO_CHOICES}:
+                raise ValidationError(
+                    {"error": f"Método de pago '{metodo_pago}' no válido."})
+            if metodo_pago == 'efectivo':
+                _caja_para_efectivo(tienda)
+            else:
+                cuenta_destino_id = _cuenta_valida(
+                    request.data.get('cuenta_destino'), tienda)
 
         # ── Validar y reservar stock ───────────────────────
         inv_reservas = []
@@ -201,64 +294,52 @@ class SeparadoListCreateView(generics.ListCreateAPIView):
                 ),
             )
 
-        # ── Abono inicial opcional ────────────────────────
-        abono_inicial     = request.data.get('abono_inicial')
-        metodo_pago       = request.data.get('metodo_pago', 'efectivo')
-        cuenta_destino_id = request.data.get('cuenta_destino')
-        en_caja           = False
+        # ── Abono inicial opcional (ya validado arriba) ───
+        en_caja = False
+        monto   = monto_inicial
 
-        if abono_inicial:
-            try:
-                monto = Decimal(str(abono_inicial))
-            except InvalidOperation:
+        if monto > 0:
+            if monto > separado.saldo_pendiente:
                 raise ValidationError(
-                    {"abono_inicial": "El monto del abono inicial no es válido."})
+                    {"abono_inicial": "El abono inicial no puede "
+                                      "superar el total del separado."})
 
-            if monto > 0:
-                if monto > separado.saldo_pendiente:
-                    raise ValidationError(
-                        {"abono_inicial": "El abono inicial no puede "
-                                          "superar el total del separado."})
+            AbonoSeparado.objects.create(
+                separado        = separado,
+                empleado        = _get_empleado(request),
+                monto           = monto,
+                metodo_pago     = metodo_pago,
+                # El efectivo nunca lleva cuenta.
+                cuenta_bancaria_id = cuenta_destino_id,
+            )
 
-                AbonoSeparado.objects.create(
-                    separado        = separado,
-                    empleado        = _get_empleado(request),
-                    monto           = monto,
-                    metodo_pago     = metodo_pago,
-                    # El efectivo nunca lleva cuenta.
-                    cuenta_bancaria_id = (
-                        None if metodo_pago == "efectivo"
-                        else (cuenta_destino_id or None)
+            separado.abono_acumulado += monto
+            separado.saldo_pendiente -= monto
+
+            if separado.saldo_pendiente <= 0:
+                separado.estado          = 'pagado'
+                separado.saldo_pendiente = Decimal('0')
+
+            separado.save()
+
+            sesion = SesionCaja.objects.filter(
+                tienda_id=separado.tienda_id, estado='abierta').first()
+            if sesion:
+                MovimientoCaja.objects.create(
+                    sesion             = sesion,
+                    tipo               = 'abono_separado',
+                    metodo_pago        = metodo_pago,
+                    monto              = monto,
+                    referencia_id      = separado.id,
+                    empleado           = _get_empleado(request),
+                    cuenta_bancaria_id = cuenta_destino_id,
+                    descripcion        = (
+                        f"Abono inicial separado #{separado.id} - "
+                        f"{separado.cliente.nombre} "
+                        f"{separado.cliente.apellido}"
                     ),
                 )
-
-                separado.abono_acumulado += monto
-                separado.saldo_pendiente -= monto
-
-                if separado.saldo_pendiente <= 0:
-                    separado.estado          = 'pagado'
-                    separado.saldo_pendiente = Decimal('0')
-
-                separado.save()
-
-                sesion = SesionCaja.objects.filter(
-                    tienda_id=separado.tienda_id, estado='abierta').first()
-                if sesion:
-                    MovimientoCaja.objects.create(
-                        sesion             = sesion,
-                        tipo               = 'abono_separado',
-                        metodo_pago        = metodo_pago,
-                        monto              = monto,
-                        referencia_id      = separado.id,
-                        empleado           = _get_empleado(request),
-                        cuenta_bancaria_id = cuenta_destino_id or None,
-                        descripcion        = (
-                            f"Abono inicial separado #{separado.id} - "
-                            f"{separado.cliente.nombre} "
-                            f"{separado.cliente.apellido}"
-                        ),
-                    )
-                    en_caja = True
+                en_caja = True
 
         headers = self.get_success_headers(serializer.data)
         return Response(
@@ -345,9 +426,11 @@ class AbonarSeparadoView(APIView):
                     {"error": f"Pago {i}: metodo de pago '{m_metodo}' no valido."},
                     status=400)
 
-            # Efectivo nunca lleva cuenta bancaria.
-            m_cuenta = None if m_metodo == "efectivo" else (
-                item.get("cuenta_destino") or None)
+            # Efectivo nunca lleva cuenta bancaria; las demás, solo una
+            # cuenta de la empresa y de esta tienda.
+            m_cuenta = None if m_metodo == "efectivo" else _cuenta_valida(
+                item.get("cuenta_destino"), separado.tienda,
+                etiqueta=f"Pago {i}: la cuenta")
 
             pagos.append({
                 "monto":          m_monto,
@@ -362,6 +445,9 @@ class AbonarSeparadoView(APIView):
                 {"error": f"Excede el saldo pendiente de "
                           f"${separado.saldo_pendiente}."},
                 status=400)
+
+        if any(p["metodo_pago"] == "efectivo" for p in pagos):
+            _caja_para_efectivo(separado.tienda)
 
         empleado = _get_empleado(request)
 
@@ -475,42 +561,71 @@ class CancelarSeparadoView(APIView):
                 observacion     = f"Cancelación separado #{separado.id}",
             )
 
-        # Registrar reversión en caja por método de pago real (no hardcoded)
+        # No se devuelve plata: lo abonado queda como saldo a favor del
+        # cliente, en un bono a su nombre que se usa en el POS como pago de
+        # otra compra. Antes se registraba una "reversión" en la caja de hoy
+        # por todo lo abonado (aunque hubiera sido por transferencia o en
+        # otros días) y el cierre no cuadraba.
+        bono = None
         if separado.abono_acumulado > 0:
-            sesion = SesionCaja.objects.filter(
-                tienda_id=separado.tienda_id, estado="abierta").first()
-            if sesion:
-                abonos_por_metodo = (
-                    AbonoSeparado.objects
-                    .filter(separado=separado)
-                    .values("metodo_pago")
-                    .annotate(total=Sum("monto"))
-                )
-                for row in abonos_por_metodo:
-                    MovimientoCaja.objects.create(
-                        sesion        = sesion,
-                        tipo          = "cancelacion_separado",
-                        metodo_pago   = row["metodo_pago"],
-                        monto         = row["total"],
-                        referencia_id = separado.id,
-                        empleado      = _get_empleado(request),
-                        descripcion   = (
-                            f"Reversión separado #{separado.id} - "
-                            f"{separado.cliente.nombre} "
-                            f"{separado.cliente.apellido}"
-                        ),
-                    )
+            from bonos.models import Bono
+            bono = Bono.objects.create(
+                empresa        = separado.tienda.empresa,
+                tienda_origen  = separado.tienda,
+                cliente        = separado.cliente,
+                valor_original = separado.abono_acumulado,
+                saldo          = separado.abono_acumulado,
+                metodo_pago    = "separado",
+            )
+            separado.bono_saldo_favor = bono
 
         separado.estado = "cancelado"
+        separado.motivo_cancelacion = str(request.data.get("motivo") or "").strip()[:200]
         separado.save()
 
         return Response({
-            "detail": f"Separado #{separado.id} cancelado. Stock restaurado.",
+            "detail": (
+                f"Separado #{separado.id} cancelado. Stock restaurado."
+                + (f" Le quedan ${bono.saldo:,.0f} a favor en el bono {bono.codigo}.".replace(",", ".")
+                   if bono else "")
+            ),
+            "bono_codigo": bono.codigo if bono else None,
+            "bono_saldo":  float(bono.saldo) if bono else 0,
+            "bono_vence":  bono.fecha_vencimiento.isoformat() if bono else None,
             "productos_restaurados": [
                 {"producto": d.producto.nombre, "cantidad": float(d.cantidad)}
                 for d in separado.detalles.all()
             ],
         })
+
+
+# ── Marcar entregado ──────────────────────────────────────
+class EntregarSeparadoView(APIView):
+    """El cliente recogió lo que ya pagó."""
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
+    def post(self, request, pk):
+        filtro = {"pk": pk}
+        if not es_superadmin(request):
+            filtro["tienda__empresa"] = get_empresa(request)
+        separado = Separado.objects.select_for_update().filter(**filtro).first()
+        if separado is None:
+            return Response({"error": "Separado no encontrado."}, status=404)
+        if request.user.rol == "cajero" and separado.tienda_id != request.user.tienda_id:
+            return Response({"error": "Ese separado es de otra tienda."}, status=403)
+        if separado.estado != "pagado":
+            return Response({"error": (
+                "Solo se entrega cuando está pagado completo. "
+                f"Le falta ${separado.saldo_pendiente:,.0f}.".replace(",", ".")
+                if separado.estado == "activo" else
+                f"Este separado está {separado.estado}.")}, status=400)
+        if separado.entregado_at:
+            return Response({"error": "Este separado ya se entregó."}, status=400)
+        separado.entregado_at  = timezone.now()
+        separado.entregado_por = _get_empleado(request)
+        separado.save(update_fields=["entregado_at", "entregado_por"])
+        return Response(SeparadoSerializer(separado, context={"request": request}).data)
 
 
 # ── Cambiar producto de un separado activo ────────────────
@@ -548,15 +663,16 @@ class CambiarProductoSeparadoView(APIView):
                 {"error": "Detalle no encontrado en este separado."}, status=404)
 
         try:
-            nuevo_producto = Producto.objects.get(pk=nuevo_producto_id)
-        except Producto.DoesNotExist:
+            nuevo_producto = Producto.objects.get(
+                pk=nuevo_producto_id, empresa_id=separado.tienda.empresa_id)
+        except (Producto.DoesNotExist, ValueError, TypeError):
             return Response({"error": "Producto no encontrado."}, status=404)
 
         try:
             nueva_cantidad = Decimal(str(
                 request.data.get("nueva_cantidad", detalle.cantidad)))
             nuevo_precio   = Decimal(str(
-                request.data.get("nuevo_precio_unitario", nuevo_producto.precio)))
+                request.data.get("nuevo_precio_unitario", nuevo_producto.precio_venta)))
         except (InvalidOperation, TypeError):
             return Response(
                 {"error": "Cantidad o precio inválido."}, status=400)
@@ -564,6 +680,44 @@ class CambiarProductoSeparadoView(APIView):
         if nueva_cantidad <= 0:
             return Response(
                 {"error": "La cantidad debe ser mayor a cero."}, status=400)
+        if nuevo_precio < 0:
+            return Response({"error": "El precio no puede ser negativo."}, status=400)
+
+        # ── Validar ANTES de mover stock ──────────────────
+        # Antes se devolvía el producto viejo al stock y después, si el nuevo
+        # no alcanzaba, se respondía error sin deshacer: el stock quedaba inflado.
+        try:
+            new_inv = Inventario.objects.select_for_update().get(
+                producto = nuevo_producto, tienda = separado.tienda)
+        except Inventario.DoesNotExist:
+            return Response({
+                "error": (
+                    f"'{nuevo_producto.nombre}' no tiene inventario "
+                    f"registrado en esta tienda."
+                )
+            }, status=400)
+
+        # Si es el mismo producto, lo que ya tenía reservado cuenta como disponible.
+        disponible = new_inv.stock_actual + (
+            detalle.cantidad if nuevo_producto.pk == detalle.producto_id else 0)
+        if disponible < nueva_cantidad:
+            return Response({
+                "error": (
+                    f"Stock insuficiente para '{nuevo_producto.nombre}'. "
+                    f"Disponible: {disponible}, "
+                    f"requerido: {nueva_cantidad}."
+                )
+            }, status=400)
+
+        nuevo_total = separado.total - detalle.subtotal + nueva_cantidad * nuevo_precio
+        if nuevo_total < separado.abono_acumulado:
+            def _p(v):
+                return f"${v:,.0f}".replace(",", ".")
+            return Response({"error": (
+                f"Con ese cambio el separado quedaría en {_p(nuevo_total)}, "
+                f"menos de lo que el cliente ya abonó ({_p(separado.abono_acumulado)}). "
+                "Elige un producto de igual o mayor valor."
+            )}, status=400)
 
         # ── Restaurar stock del producto anterior ─────────
         old_inv, _ = Inventario.objects.select_for_update().get_or_create(
@@ -588,27 +742,8 @@ class CambiarProductoSeparadoView(APIView):
             ),
         )
 
-        # ── Validar y reservar stock del nuevo producto ───
-        try:
-            new_inv = Inventario.objects.select_for_update().get(
-                producto = nuevo_producto, tienda = separado.tienda)
-        except Inventario.DoesNotExist:
-            return Response({
-                "error": (
-                    f"'{nuevo_producto.nombre}' no tiene inventario "
-                    f"registrado en esta tienda."
-                )
-            }, status=400)
-
-        if new_inv.stock_actual < nueva_cantidad:
-            return Response({
-                "error": (
-                    f"Stock insuficiente para '{nuevo_producto.nombre}'. "
-                    f"Disponible: {new_inv.stock_actual}, "
-                    f"requerido: {nueva_cantidad}."
-                )
-            }, status=400)
-
+        # ── Reservar stock del nuevo producto ─────────────
+        new_inv.refresh_from_db(fields=["stock_actual"])  # por si es el mismo
         new_inv.stock_actual -= nueva_cantidad
         new_inv.save(update_fields=["stock_actual"])
 
@@ -643,6 +778,8 @@ class CambiarProductoSeparadoView(APIView):
             Decimal("0"),
             separado.total - separado.abono_acumulado,
         )
+        if separado.saldo_pendiente <= 0:
+            separado.estado = "pagado"   # quedó cubierto con lo abonado
         separado.save()
 
         return Response({
@@ -653,6 +790,7 @@ class CambiarProductoSeparadoView(APIView):
             "total":              float(separado.total),
             "saldo_pendiente":    float(separado.saldo_pendiente),
             "abono_acumulado":    float(separado.abono_acumulado),
+            "estado":             separado.estado,
             "detalle_id":         detalle.pk,
             "nuevo_producto_id":  nuevo_producto.id,
             "nuevo_producto_nombre": nuevo_producto.nombre,
@@ -742,6 +880,7 @@ class AlertasSeparadosView(APIView):
                 'saldo_pendiente': float(sep.saldo_pendiente),
                 'fecha_limite':    str(sep.fecha_limite),
                 'dias_restantes':  (sep.fecha_limite - hoy).days,
+                'telefono':        sep.cliente.telefono or '',
             }
 
         return Response({
@@ -850,21 +989,29 @@ class RecordatoriosSeparadosView(APIView):
     permission_classes = [EsAdminOSupervisor]
 
     def post(self, request):
-        dias = int(request.query_params.get("dias", 3))
+        try:
+            dias = int(request.query_params.get("dias", 3))
+        except (TypeError, ValueError):
+            dias = 3
         tienda_id = request.query_params.get("tienda_id")
 
         hoy     = timezone.localdate()
         limite  = hoy + timedelta(days=dias)
 
-        qs = scope_qs(
-            request,
-            Separado.objects.filter(
-                estado="activo",
-                fecha_limite__isnull=False,
-                fecha_limite__gte=hoy,
-                fecha_limite__lte=limite,
-            ).select_related("cliente", "tienda"),
-        )
+        # La app puede mandar los separados que eligió (vencidos incluidos).
+        # Sin lista: como siempre, los que vencen en los próximos `dias`.
+        ids = request.data.get("separado_ids") if hasattr(request, "data") else None
+        base = Separado.objects.filter(estado="activo").select_related("cliente", "tienda")
+        if isinstance(ids, list) and ids:
+            try:
+                ids = [int(i) for i in ids]
+            except (TypeError, ValueError):
+                return Response({"error": "Lista de separados no válida."}, status=400)
+            base = base.filter(pk__in=ids)
+        else:
+            base = base.filter(fecha_limite__isnull=False,
+                               fecha_limite__gte=hoy, fecha_limite__lte=limite)
+        qs = scope_qs(request, base)
 
         if tienda_id:
             qs = qs.filter(tienda_id=tienda_id)

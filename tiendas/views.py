@@ -17,9 +17,11 @@ class TiendaListCreateView(generics.ListCreateAPIView):
     permission_classes = [EsAdmin]
 
     def get_queryset(self):
+        from django.db.models import Count, Q
         qs = scope_qs(
             self.request,
-            Tienda.objects.prefetch_related("empleados"),
+            Tienda.objects.select_related("empresa").annotate(
+                n_empleados=Count("empleados", filter=Q(empleados__activo=True))),
             campo_empresa="empresa",
         )
         solo_activas = self.request.query_params.get("activo")

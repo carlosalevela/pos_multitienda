@@ -57,6 +57,7 @@ def _tier_info(obj, tier_configs=None):
 # ─── Cliente ────────────────────────────────────────────────────────────────
 class ClienteSerializer(serializers.ModelSerializer):
     tier_info = serializers.SerializerMethodField()
+    saldos    = serializers.SerializerMethodField()
 
     class Meta:
         model  = Cliente
@@ -64,11 +65,30 @@ class ClienteSerializer(serializers.ModelSerializer):
             'id', 'empresa', 'tienda', 'nombre', 'apellido', 'cedula_nit',
             'telefono', 'email', 'direccion',
             'activo', 'total_acumulado', 'limite_credito', 'tier_info', 'created_at',
+            'saldos',
         ]
         read_only_fields = ['id', 'empresa', 'total_acumulado', 'created_at']
 
     def get_tier_info(self, obj):
         return _tier_info(obj, self.context.get('tier_configs'))
+
+    def get_saldos(self, obj):
+        """Lo que debe: separados activos + ventas a crédito sin pagar."""
+        todos = self.context.get('saldos')
+        if todos is None:
+            from .views import saldos_de_clientes
+            todos = saldos_de_clientes([obj.id])
+        d = todos.get(obj.id)
+        if not d:
+            return None
+        vence = d['proximo_vencimiento']
+        return {
+            'separados':           float(d['saldo_separados']),
+            'separados_activos':   d['separados_activos'],
+            'proximo_vencimiento': str(vence) if vence else None,
+            'credito':             float(d['saldo_credito']),
+            'total':               float(d['saldo_separados'] + d['saldo_credito']),
+        }
 
     def validate_telefono(self, value):
         if not value:
@@ -170,6 +190,11 @@ class SeparadoSerializer(serializers.ModelSerializer):
     cliente_telefono   = serializers.SerializerMethodField()
     tienda_nombre      = serializers.CharField(source='tienda.nombre', read_only=True)
     empleado_nombre    = serializers.SerializerMethodField()
+    entregado_por_nombre = serializers.SerializerMethodField()
+    bono_codigo        = serializers.SerializerMethodField()
+    bono_saldo         = serializers.SerializerMethodField()
+    bono_estado        = serializers.SerializerMethodField()
+    bono_vence         = serializers.SerializerMethodField()
 
     class Meta:
         model  = Separado
@@ -180,11 +205,32 @@ class SeparadoSerializer(serializers.ModelSerializer):
             'total', 'abono_acumulado', 'saldo_pendiente',
             'fecha_limite', 'estado',
             'created_at', 'detalles', 'abonos',
+            'entregado_at', 'entregado_por_nombre',
+            'bono_codigo', 'bono_saldo', 'bono_estado', 'bono_vence',
+            'motivo_cancelacion',
         ]
         read_only_fields = [
             'id', 'total', 'abono_acumulado',
             'saldo_pendiente', 'estado', 'empleado', 'created_at',
+            'entregado_at', 'motivo_cancelacion',
         ]
+
+    def get_entregado_por_nombre(self, obj):
+        e = obj.entregado_por
+        return f'{e.nombre} {e.apellido}'.strip() if e else None
+
+    def get_bono_codigo(self, obj):
+        return obj.bono_saldo_favor.codigo if obj.bono_saldo_favor_id else None
+
+    def get_bono_saldo(self, obj):
+        return float(obj.bono_saldo_favor.saldo) if obj.bono_saldo_favor_id else None
+
+    def get_bono_vence(self, obj):
+        b = obj.bono_saldo_favor
+        return b.fecha_vencimiento.isoformat() if b else None
+
+    def get_bono_estado(self, obj):
+        return obj.bono_saldo_favor.estado if obj.bono_saldo_favor_id else None
 
     def get_cliente_nombre(self, obj):
         return f'{obj.cliente.nombre} {obj.cliente.apellido}'

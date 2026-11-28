@@ -1,3 +1,4 @@
+from devoluciones.models import REEMBOLSADO
 from decimal import Decimal
 
 from django.db.models import Count, DecimalField, OuterRef, Q, Subquery, Sum, Value
@@ -68,7 +69,7 @@ class SesionCajaListaSerializer(serializers.ModelSerializer):
             tienda=obj.tienda, estado="procesada",
             created_at__gte=obj.fecha_apertura, created_at__lte=cierre,
         )
-        dev_d  = base_d.filter(tipo="devolucion", metodo_devolucion="efectivo").aggregate(t=Sum("total_devuelto"))["t"] or Decimal("0")
+        dev_d  = base_d.filter(tipo="devolucion", metodo_devolucion="efectivo").aggregate(t=Sum(REEMBOLSADO))["t"] or Decimal("0")
         cob_d  = base_d.filter(tipo="cambio", tipo_diferencia="cobrar",   metodo_pago_diferencia="efectivo").aggregate(t=Sum("diferencia"))["t"] or Decimal("0")
         dv_d   = base_d.filter(tipo="cambio", tipo_diferencia="devolver", metodo_pago_diferencia="efectivo").aggregate(t=Sum("diferencia"))["t"] or Decimal("0")
         dev_ef = dev_d + dv_d - cob_d
@@ -208,7 +209,7 @@ class SesionCajaResumenSerializer(serializers.ModelSerializer):
     def _dev_neto_ef(self, obj):
         if not hasattr(obj, "_resumen_dev_ef"):
             base     = self._base_dev(obj)
-            dev      = base.filter(tipo="devolucion", metodo_devolucion="efectivo").aggregate(t=Sum("total_devuelto"))["t"] or 0
+            dev      = base.filter(tipo="devolucion", metodo_devolucion="efectivo").aggregate(t=Sum(REEMBOLSADO))["t"] or 0
             cobrar   = base.filter(tipo="cambio", tipo_diferencia="cobrar",   metodo_pago_diferencia="efectivo").aggregate(t=Sum("diferencia"))["t"] or 0
             devolver = base.filter(tipo="cambio", tipo_diferencia="devolver", metodo_pago_diferencia="efectivo").aggregate(t=Sum("diferencia"))["t"] or 0
             obj._resumen_dev_ef = Decimal(str(dev + devolver - cobrar))
@@ -775,7 +776,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
     def _dev_cache_all(self, obj):
         if not hasattr(self, "_dev_full_cache"):
             base         = self._base_dev_hist(obj)
-            dev          = float(base.filter(tipo="devolucion", metodo_devolucion="efectivo").aggregate(t=Sum("total_devuelto"))["t"] or 0)
+            dev          = float(base.filter(tipo="devolucion", metodo_devolucion="efectivo").aggregate(t=Sum(REEMBOLSADO))["t"] or 0)
             cobrar       = float(base.filter(tipo="cambio", tipo_diferencia="cobrar",   metodo_pago_diferencia="efectivo").aggregate(t=Sum("diferencia"))["t"] or 0)
             devolver     = float(base.filter(tipo="cambio", tipo_diferencia="devolver", metodo_pago_diferencia="efectivo").aggregate(t=Sum("diferencia"))["t"] or 0)
             cobrar_tar   = float(base.filter(tipo="cambio", tipo_diferencia="cobrar",   metodo_pago_diferencia="tarjeta").aggregate(t=Sum("diferencia"))["t"] or 0)

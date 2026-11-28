@@ -387,11 +387,10 @@ class CambioPOSSerializer(serializers.Serializer):
                     impuesto_total_venta += base * (producto.porcentaje_impuesto / Decimal("100"))
 
             # ── PASO 3: Crear Venta ───────────────────────────────────────────
-            metodo = (
-                "mixto"                      if len(pagos_data) > 1
-                else pagos_data[0]["metodo"] if pagos_data
-                else "efectivo"
-            )
+            # Siempre mixto: parte la cubre lo devuelto (PagoVenta "devolucion")
+            # y la caja solo debe contar los pagos en plata. Con un solo pago
+            # quedaba "efectivo" por el total y el cierre daba un faltante falso.
+            metodo = "mixto"
             venta = Venta.objects.create(
                 empresa         = empresa,
                 numero_factura  = numero,

@@ -5,7 +5,7 @@ import pdfplumber
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import generics
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -19,6 +19,63 @@ from caja.models import SesionCaja
 from contabilidad.models import Gasto
 
 
+# ── Pago a proveedores ────────────────────────────────────────
+
+def registrar_pago_proveedor(request, compra, tienda, datos):
+    """Crea el gasto de 'Proveedor' por lo que se le pagó a [compra].
+
+    datos: metodo_pago ('efectivo' | 'transferencia'), cuenta_bancaria,
+    fecha (no futura) y de_caja (solo efectivo de hoy: va al cierre de la
+    caja abierta). Sin metodo_pago (apps viejas) queda como transferencia
+    sin caja, que es lo que no descuadra ningún cierre.
+    """
+    from datetime import date as _date
+    from configuracion.models import CuentaBancaria
+    metodo = str(datos.get("metodo_pago") or "transferencia")
+    if metodo not in ("efectivo", "transferencia"):
+        raise ValidationError({"metodo_pago": "Elige efectivo o transferencia."})
+    cuenta = None
+    if metodo == "transferencia" and datos.get("cuenta_bancaria"):
+        cuenta = CuentaBancaria.objects.filter(
+            pk=datos.get("cuenta_bancaria"), empresa_id=tienda.empresa_id).first()
+        if cuenta is None:
+            raise ValidationError({"cuenta_bancaria": "Esa cuenta no es de la empresa."})
+    hoy = timezone.localdate()
+    fecha = hoy
+    if datos.get("fecha"):
+        try:
+            fecha = _date.fromisoformat(str(datos["fecha"])[:10])
+        except ValueError:
+            raise ValidationError({"fecha": "Fecha no válida."})
+        if fecha > hoy:
+            raise ValidationError({"fecha": "La fecha del pago no puede ser futura."})
+    sesion = None
+    if str(datos.get("de_caja", "")).lower() in ("1", "true", "si", "sí"):
+        if metodo != "efectivo" or fecha != hoy:
+            raise ValidationError({"de_caja": "Solo el efectivo de hoy sale de la caja."})
+        sesion = SesionCaja.objects.filter(tienda=tienda, estado="abierta").first()
+        if sesion is None:
+            raise ValidationError({"de_caja": "Esa tienda no tiene la caja abierta."})
+    return Gasto.objects.create(
+        tienda=tienda, empleado=request.user, sesion_caja=sesion,
+        categoria="Proveedor",
+        descripcion=f"{compra.numero_orden} — {compra.proveedor.nombre}",
+        monto=compra.total, metodo_pago=metodo, cuenta_bancaria=cuenta,
+        visibilidad="solo_admin", fecha=fecha,
+    )
+
+
+def tienda_de_compra(compra):
+    """La tienda de la compra, o la primera de su reparto si es multi-tienda."""
+    if compra.tienda_id:
+        return compra.tienda
+    for d in compra.detalles.all():
+        primera = d.distribuciones.select_related("tienda").first()
+        if primera:
+            return primera.tienda
+    return None
+
+
 # ── Proveedores ───────────────────────────────────────────────
 
 class ProveedorListCreateView(generics.ListCreateAPIView):
@@ -26,14 +83,26 @@ class ProveedorListCreateView(generics.ListCreateAPIView):
     permission_classes = [EsAdminOSupervisor]
 
     def get_queryset(self):
-        qs = scope_qs(
-            self.request,
-            Proveedor.objects.filter(activo=True),
-            campo_empresa="empresa",
-        )
+        from django.db.models import Count, Q as _Q, Sum as _Sum
+        estado = self.request.query_params.get("estado", "activos")
+        base = Proveedor.objects.all()
+        if estado == "inactivos":
+            base = base.filter(activo=False)
+        elif estado != "todos":
+            base = base.filter(activo=True)
+        qs = scope_qs(self.request, base, campo_empresa="empresa")
         q = self.request.query_params.get("q")
         if q:
-            qs = qs.filter(nombre__icontains=q)
+            qs = qs.filter(_Q(nombre__icontains=q) | _Q(nit__icontains=q) | _Q(telefono__icontains=q))
+        # Cuántas órdenes, cuánto se le ha comprado y cuánto se le debe.
+        hoy = timezone.localdate()
+        deuda = _Q(compra__a_credito=True, compra__pagado=False, compra__estado="recibida")
+        qs = qs.annotate(
+            n_ordenes=Count("compra", filter=~_Q(compra__estado="cancelada"), distinct=True),
+            total_comprado=_Sum("compra__total", filter=_Q(compra__estado="recibida")),
+            deuda=_Sum("compra__total", filter=deuda),
+            deuda_vencida=_Sum("compra__total", filter=deuda & _Q(compra__fecha_vencimiento__lt=hoy)),
+        )
         return qs.order_by("nombre")
 
     def perform_create(self, serializer):
@@ -327,29 +396,15 @@ class RecibirCompraView(APIView):
         compra.fecha_recepcion = timezone.now()
         compra.save()
 
-        # Registrar gasto contable
-        tienda_gasto = compra.tienda
-        if tienda_gasto is None:
-            # Para compras multi-tienda tomamos la tienda del primer detalle con distribución
-            for d in compra.detalles.all():
-                primera = d.distribuciones.first()
-                if primera:
-                    tienda_gasto = primera.tienda
-                    break
-        if tienda_gasto and compra.total > 0:
-            sesion_gasto = SesionCaja.objects.filter(
-                tienda=tienda_gasto, estado="abierta").first()
-            Gasto.objects.create(
-                tienda      = tienda_gasto,
-                empleado    = empleado_obj,
-                sesion_caja = sesion_gasto,
-                categoria   = 'Proveedor',
-                descripcion = (f'Recepción {compra.numero_orden} — '
-                               f'{compra.proveedor.nombre}'),
-                monto       = compra.total,
-                metodo_pago = 'transferencia',
-                visibilidad = 'solo_admin',
-            )
+        # Gasto contable: solo si es de contado (se pagó al recibir). Una
+        # compra a crédito queda en Por pagar y el gasto se registra cuando
+        # se le paga al proveedor (MarcarPagadaView). Antes se registraba
+        # siempre y se pegaba a la caja abierta, descuadrando el cierre.
+        tienda_gasto = tienda_de_compra(compra)
+        if not compra.a_credito and tienda_gasto and compra.total > 0:
+            registrar_pago_proveedor(request, compra, tienda_gasto, request.data)
+            compra.pagado = True
+            compra.save(update_fields=["pagado"])
 
         tienda_nombre = compra.tienda.nombre if compra.tienda else "Multi-tienda"
         return Response({
@@ -888,10 +943,25 @@ class CuentasPagarView(APIView):
             })
             total_deuda += float(c.total)
 
+        # A crédito pero todavía sin recibir: se verán, sin botón de pagar.
+        pendientes = scope_qs(
+            request,
+            Compra.objects.filter(a_credito=True, pagado=False, estado="pendiente"),
+            campo_empresa="proveedor__empresa", tienda_id=tienda_id)
+        por_recibir = [{
+            "id":                c.id,
+            "numero_orden":      c.numero_orden,
+            "proveedor_id":      c.proveedor_id,
+            "proveedor_nombre":  c.proveedor.nombre,
+            "total":             float(c.total),
+            "fecha_vencimiento": c.fecha_vencimiento.isoformat() if c.fecha_vencimiento else None,
+        } for c in pendientes.select_related("proveedor").order_by("fecha_vencimiento")]
+
         return Response({
             "total_deuda": round(total_deuda, 2),
             "cantidad":    len(compras),
             "compras":     compras,
+            "por_recibir": por_recibir,
         })
 
 
@@ -913,7 +983,15 @@ class MarcarPagadaView(APIView):
 
         if not compra.a_credito:
             return Response({"error": "Esta compra no es a crédito."}, status=400)
+        if compra.pagado:
+            return Response({"error": "Esta compra ya está pagada."}, status=400)
+        if compra.estado != "recibida":
+            return Response({"error": "Primero recibe la mercancía; después se paga."}, status=400)
 
-        compra.pagado = True
-        compra.save(update_fields=["pagado"])
+        with transaction.atomic():
+            tienda = tienda_de_compra(compra)
+            if tienda is not None and compra.total > 0:
+                registrar_pago_proveedor(request, compra, tienda, request.data)
+            compra.pagado = True
+            compra.save(update_fields=["pagado"])
         return Response({"id": compra.id, "pagado": True})

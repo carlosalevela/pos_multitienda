@@ -21,6 +21,41 @@ def _es_otra_tienda(user, tienda_id) -> bool:
     return user.tienda_id is not None and user.tienda_id != tienda_id
 
 
+class _Rechazo(Exception):
+    def __init__(self, mensaje):
+        super().__init__(mensaje)
+        self.mensaje = mensaje
+
+
+def _cuenta_de_tienda(cuenta_id, tienda):
+    """La cuenta destino solo puede ser de la empresa y de esa tienda
+    (o de todas las tiendas). Antes se aceptaba cualquiera, aun de otra
+    empresa, y un id malo se ignoraba en silencio."""
+    if not cuenta_id:
+        return None
+    from configuracion.models import CuentaBancaria
+    from django.db.models import Q as _Q
+    try:
+        cid = int(cuenta_id)
+    except (TypeError, ValueError):
+        raise _Rechazo("La cuenta elegida no es válida.")
+    cuenta = CuentaBancaria.objects.filter(
+        _Q(tienda=tienda) | _Q(tienda__isnull=True),
+        pk=cid, empresa_id=tienda.empresa_id, activo=True).first()
+    if cuenta is None:
+        raise _Rechazo("Esa cuenta no es de esta tienda.")
+    return cuenta
+
+
+def _exigir_caja(tienda):
+    """La plata en efectivo sale o entra del cajón: tiene que haber una
+    caja abierta para que quede en su cuadre."""
+    from caja.models import SesionCaja
+    if not SesionCaja.objects.filter(tienda=tienda, estado="abierta").exists():
+        raise _Rechazo(f"{tienda.nombre} no tiene la caja abierta. Ábrela o "
+                       "elige transferencia o tarjeta.")
+
+
 def _restaurar_stock(devolucion: Devolucion, empleado, venta) -> None:
     for detalle in devolucion.detalles.select_related("producto"):
         # Asegurar que la fila existe antes de lockear (evita IntegrityError en concurrent creates)
@@ -38,15 +73,21 @@ def _restaurar_stock(devolucion: Devolucion, empleado, venta) -> None:
             producto=detalle.producto,
             tienda=devolucion.tienda,
         )
-        inv.stock_averias += detalle.cantidad
-        inv.save(update_fields=["stock_averias"])
+        if detalle.a_averias:
+            inv.stock_averias += detalle.cantidad
+            inv.save(update_fields=["stock_averias"])
+        else:
+            # Vino en buen estado: se puede volver a vender.
+            inv.stock_actual += detalle.cantidad
+            inv.save(update_fields=["stock_actual"])
         MovimientoInventario.objects.create(
             producto=detalle.producto, tienda=devolucion.tienda,
-            empleado=empleado, tipo="dano",
+            empleado=empleado, tipo="dano" if detalle.a_averias else "entrada",
             cantidad=detalle.cantidad, referencia_tipo="devolucion",
             referencia_id=devolucion.id,
             observacion=f"Devolución DEV-{devolucion.id} | "
-                        f"{venta.numero_factura} → avería",
+                        f"{venta.numero_factura} → "
+                        f"{'avería' if detalle.a_averias else 'stock (buen estado)'}",
         )
 
 
@@ -54,8 +95,8 @@ def _restaurar_stock_cambio(devolucion: Devolucion, empleado, venta) -> None:
     """Cambio: el producto recibido del cliente vuelve al inventario o a averías
     según motivo_cambio ('gusto' → stock_actual; 'averia'/'producto_danado' → stock_averias).
     """
-    es_averia = devolucion.motivo_cambio in ("averia", "producto_danado")
     for detalle in devolucion.detalles.select_related("producto"):
+        es_averia = detalle.a_averias
         Inventario.objects.get_or_create(
             producto=detalle.producto,
             tienda=devolucion.tienda,
@@ -92,24 +133,38 @@ def _restaurar_stock_cambio(devolucion: Devolucion, empleado, venta) -> None:
 
 
 def _revertir_stock(devolucion: Devolucion, empleado) -> None:
-    """Cancela una DEVOLUCIÓN: quita el producto de averías."""
+    """Cancela una DEVOLUCIÓN: saca cada producto de donde entró (averías
+    o stock) y quita el abono que hizo a la deuda de una venta a crédito."""
     for detalle in devolucion.detalles.select_related("producto"):
         inv = Inventario.objects.select_for_update().filter(
             producto=detalle.producto,
             tienda=devolucion.tienda,
         ).first()
         if inv:
-            inv.stock_averias = max(
-                Decimal("0"), inv.stock_averias - detalle.cantidad)
-            inv.save(update_fields=["stock_averias"])
+            if detalle.a_averias:
+                inv.stock_averias = max(
+                    Decimal("0"), inv.stock_averias - detalle.cantidad)
+                inv.save(update_fields=["stock_averias"])
+            else:
+                inv.stock_actual = max(
+                    Decimal("0"), inv.stock_actual - detalle.cantidad)
+                inv.save(update_fields=["stock_actual"])
         MovimientoInventario.objects.create(
             producto=detalle.producto, tienda=devolucion.tienda,
             empleado=empleado, tipo="ajuste",
             cantidad=detalle.cantidad,
             referencia_tipo="cancelacion_devolucion",
             referencia_id=devolucion.id,
-            observacion=f"Cancelación DEV-{devolucion.id} | avería revertida",
+            observacion=f"Cancelación DEV-{devolucion.id} | "
+                        f"{'avería' if detalle.a_averias else 'stock'} revertido",
         )
+    if devolucion.abonado_credito > 0:
+        pago = (PagoVenta.objects
+                .filter(venta=devolucion.venta, metodo="nota_credito",
+                        monto=devolucion.abonado_credito)
+                .order_by("-id").first())
+        if pago:
+            pago.delete()
 
 
 def _revertir_stock_cambio(devolucion: Devolucion, empleado) -> None:
@@ -118,9 +173,9 @@ def _revertir_stock_cambio(devolucion: Devolucion, empleado) -> None:
       (stock_actual si era 'gusto'; stock_averias si era 'averia'/'producto_danado').
     - Devuelve a stock_actual los productos entregados al cliente.
     """
-    es_averia = devolucion.motivo_cambio in ("averia", "producto_danado")
-    # 1) Revertir lo que el cliente trajo
+    # 1) Revertir lo que el cliente trajo (cada producto de donde quedó)
     for detalle in devolucion.detalles.select_related("producto"):
+        es_averia = detalle.a_averias
         inv = Inventario.objects.select_for_update().filter(
             producto=detalle.producto,
             tienda=devolucion.tienda,
@@ -263,36 +318,45 @@ class CrearDevolucionView(APIView):
                               f"{disponible} unidades disponibles."},
                     status=status.HTTP_400_BAD_REQUEST)
 
-        cuenta_destino = None
-        cuenta_destino_id = request.data.get("cuenta_destino")
-        if cuenta_destino_id:
-            from configuracion.models import CuentaBancaria
-            try:
-                cuenta_destino = CuentaBancaria.objects.get(pk=int(cuenta_destino_id))
-            except (CuentaBancaria.DoesNotExist, TypeError, ValueError):
-                pass
-
-        devolucion = serializer.save(
-            empleado=request.user, tienda=venta.tienda,
-            cuenta_destino=cuenta_destino)
-        _restaurar_stock(devolucion, request.user, venta)
-
-        # Si la venta fue a crédito, reducir la deuda pendiente
+        # Venta a crédito con saldo: lo devuelto primero abona a la deuda y
+        # solo lo que sobre se le devuelve en plata. Antes bajaba la deuda
+        # Y ADEMÁS se le entregaba la plata.
+        total = sum((d["subtotal"] for d in serializer.validated_data["detalles"]), Decimal("0"))
+        aplicar = Decimal("0")
         if venta.a_credito:
             saldo = venta.saldo_pendiente
             if saldo > 0:
-                aplicar = min(devolucion.total_devuelto, saldo)
-                PagoVenta.objects.create(
-                    venta=venta,
-                    metodo="nota_credito",
-                    monto=aplicar,
-                )
+                aplicar = min(total, saldo)
+        reembolso = total - aplicar
+        metodo = serializer.validated_data.get("metodo_devolucion", "efectivo")
+        try:
+            cuenta_destino = None
+            if reembolso > 0:
+                if metodo == "efectivo":
+                    _exigir_caja(venta.tienda)
+                elif metodo in ("transferencia", "tarjeta"):
+                    cuenta_destino = _cuenta_de_tienda(request.data.get("cuenta_destino"), venta.tienda)
+            else:
+                metodo = "nota_credito"   # todo fue a la deuda: no salió plata
+        except _Rechazo as e:
+            return Response({"error": e.mensaje}, status=status.HTTP_400_BAD_REQUEST)
+
+        devolucion = serializer.save(
+            empleado=request.user, tienda=venta.tienda,
+            cuenta_destino=cuenta_destino, metodo_devolucion=metodo,
+            abonado_credito=aplicar)
+        _restaurar_stock(devolucion, request.user, venta)
+
+        if aplicar > 0:
+            PagoVenta.objects.create(venta=venta, metodo="nota_credito", monto=aplicar)
 
         return Response({
             "detail":          "Devolución procesada correctamente.",
             "devolucion_id":   devolucion.id,
             "venta":           venta.numero_factura,
             "total_devuelto":  float(devolucion.total_devuelto),
+            "abonado_credito": float(devolucion.abonado_credito),
+            "reembolsado":     float(devolucion.total_devuelto - devolucion.abonado_credito),
             "metodo":          devolucion.metodo_devolucion,
             "productos_devueltos": [
                 {
@@ -490,16 +554,23 @@ class CambioProductoView(APIView):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-        cuenta_destino = None
-        cuenta_destino_id = request.data.get("cuenta_destino")
-        if cuenta_destino_id:
-            from configuracion.models import CuentaBancaria
-            try:
-                cuenta_destino = CuentaBancaria.objects.get(pk=int(cuenta_destino_id))
-            except (CuentaBancaria.DoesNotExist, TypeError, ValueError):
-                pass
+        try:
+            cuenta_destino = None
+            if diferencia != 0:
+                if metodo_pago_diferencia == "efectivo":
+                    _exigir_caja(venta.tienda)
+                elif metodo_pago_diferencia in ("transferencia", "tarjeta"):
+                    cuenta_destino = _cuenta_de_tienda(
+                        request.data.get("cuenta_destino"), venta.tienda)
+        except _Rechazo as e:
+            return Response({"error": e.mensaje}, status=status.HTTP_400_BAD_REQUEST)
 
         motivo_cambio = request.data.get("motivo_cambio", "averia") or "averia"
+        por_producto = any(isinstance(d, dict) and d.get("estado") for d in detalles_data)
+        if por_producto:
+            # Si alguno viene dañado, el motivo general queda como avería.
+            motivo_cambio = ("averia" if any(d.get("estado") != "bueno" for d in detalles_data)
+                             else "gusto")
         devolucion = serializer.save(
             empleado=request.user,
             tienda=venta.tienda,
@@ -516,6 +587,9 @@ class CambioProductoView(APIView):
             cuenta_destino=cuenta_destino,
         )
 
+        if not por_producto:
+            devolucion.detalles.update(
+                a_averias=motivo_cambio in ("averia", "producto_danado"))
         _restaurar_stock_cambio(devolucion, request.user, venta)
 
         # Descontar stock y registrar movimiento por cada reemplazo
@@ -531,8 +605,11 @@ class CambioProductoView(APIView):
         ])
 
         for r in reemplazos_procesados:
-            r["inventario"].stock_actual -= r["cantidad"]
-            r["inventario"].save(update_fields=["stock_actual"])
+            # Se relee: si se lleva el mismo producto que trajo, ya se le sumó.
+            inv_r = r["inventario"]
+            inv_r.refresh_from_db(fields=["stock_actual"])
+            inv_r.stock_actual -= r["cantidad"]
+            inv_r.save(update_fields=["stock_actual"])
             MovimientoInventario.objects.create(
                 producto=r["producto"], tienda=venta.tienda,
                 empleado=request.user, tipo="salida",

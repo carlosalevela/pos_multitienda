@@ -7,7 +7,7 @@ from .views import (
     ComparativoTiendasView, VentasPorEmpleadoView,
     PuntoEquilibrioView, FlujoCajaView,
     TopClientesView, RentabilidadProductosView,
-    ExportarContabilidadView,
+    ExportarContabilidadView, PanelContabilidadView,
 )
 
 urlpatterns = [
@@ -19,6 +19,7 @@ urlpatterns = [
     path("reportes/mensual/",             ResumenMensualView.as_view(),       name="reporte_mensual"),
     path("reportes/anual/",               ResumenAnualView.as_view(),         name="resumen_anual"),
     path("reportes/rango/",               ResumenRangoView.as_view(),         name="resumen_rango"),
+    path("reportes/panel/",               PanelContabilidadView.as_view(),    name="panel_contabilidad"),
     path("reportes/top-productos/",       ProductosMasVendidosView.as_view(), name="top_productos"),
     path("reportes/estado-resultados/",   EstadoResultadosView.as_view(),     name="estado_resultados"),
     path("reportes/comparativo-tiendas/", ComparativoTiendasView.as_view(),   name="comparativo_tiendas"),

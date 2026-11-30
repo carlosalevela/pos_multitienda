@@ -250,9 +250,19 @@ class AppVersionView(APIView):
     permission_classes = [AllowAny]
 
     # Actualiza estos valores al publicar una nueva versión
-    LATEST_VERSION = "1.6.1"
-    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.1/POS_Multitienda_Setup.exe"
-    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.1/app-release.apk"
+    LATEST_VERSION = "1.6.2"
+    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.2/POS_Multitienda_Setup.exe"
+    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.2/app-release.apk"
+    # Qué trae (se muestra en la ventana de actualizar). Cortas, para el cajero.
+    NOTAS = [
+        "Contabilidad nueva en el celular: día, mes y año con la ganancia real.",
+        "Cierre de caja más claro: se ve lo contado y el sobrante o faltante.",
+        "Aviso de versión nueva sin interrumpir la venta.",
+        "Arreglos en los reportes: bonos, cambios y cambio de tienda.",
+    ]
+    # True solo para arreglos que no pueden esperar: la app pide actualizar
+    # al terminar la venta o el cierre en curso, y no deja seguir sin hacerlo.
+    OBLIGATORIA = False
 
     def get(self, request):
         client_version = request.query_params.get('v', 'desconocida')
@@ -268,5 +278,6 @@ class AppVersionView(APIView):
             "version":      self.LATEST_VERSION,
             "download_url": self.DOWNLOAD_URL,
             "apk_url":      self.APK_URL,
-            "obligatoria":  False,
+            "obligatoria":  self.OBLIGATORIA,
+            "notas":        self.NOTAS,
         })

@@ -185,3 +185,18 @@ class DetalleReemplazo(models.Model):
 from django.db.models import DecimalField as _DecimalField, ExpressionWrapper as _EW, F as _F  # noqa: E402
 REEMBOLSADO = _EW(_F("total_devuelto") - _F("abonado_credito"),
                   output_field=_DecimalField(max_digits=12, decimal_places=2))
+
+# Cuánto le quita una devolución o un cambio a lo vendido, para los reportes:
+#   • devolución: todo lo devuelto (total_reemplazo vacío).
+#   • cambio en el módulo de devoluciones: lo devuelto menos lo que el cliente
+#     se llevó a cambio (total_reemplazo). Si se llevó algo más caro y pagó la
+#     diferencia, queda negativo: el cambio SUMÓ a las ventas.
+#   • cambio desde el POS: total_reemplazo vacío, se resta todo lo devuelto,
+#     porque lo que se llevó ya quedó como una venta nueva.
+# Antes los reportes restaban lo devuelto entero también en los cambios del
+# módulo, como si fueran ventas perdidas.
+from django.db.models import Value as _Value  # noqa: E402
+from django.db.models.functions import Coalesce as _Coalesce  # noqa: E402
+IMPACTO_VENTAS = _EW(
+    _F("total_devuelto") - _Coalesce(_F("total_reemplazo"), _Value(0, output_field=_DecimalField())),
+    output_field=_DecimalField(max_digits=12, decimal_places=2))

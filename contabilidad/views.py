@@ -19,7 +19,7 @@ from core.permissions import (
     EsAdmin, EsAdminOSupervisor, EsAdminSupervisorOCajero,
     es_superadmin, get_empresa, scope_qs,
 )
-from devoluciones.models import Devolucion, REEMBOLSADO
+from devoluciones.models import Devolucion, IMPACTO_VENTAS, REEMBOLSADO
 from productos.models import MovimientoInventario
 from ventas.metodos import lista_por_metodo, ventas_por_metodo
 from ventas.models import DetalleVenta, PagoVenta, Venta
@@ -279,6 +279,41 @@ class GastoDetailView(generics.RetrieveDestroyAPIView):
 
 
 # ── Resumen diario ────────────────────────────────────────────
+def _plata_devuelta_por_sesion(sesion_ids):
+    """[{venta__sesion_caja_id, total}] con la plata que salió al cliente:
+    devoluciones reembolsadas (sin lo abonado a créditos) + diferencias de
+    cambios devueltas. Un cambio sin diferencia, o uno desde el POS (nota
+    crédito), no saca plata de la caja."""
+    from collections import defaultdict
+    tot = defaultdict(lambda: Decimal("0"))
+    base = Devolucion.objects.filter(venta__sesion_caja_id__in=sesion_ids, estado="procesada")
+    for d in (base.filter(tipo="devolucion").exclude(metodo_devolucion="nota_credito")
+              .values("venta__sesion_caja_id").annotate(t=Sum(REEMBOLSADO))):
+        tot[d["venta__sesion_caja_id"]] += d["t"] or 0
+    for d in (base.filter(tipo="cambio", tipo_diferencia="devolver")
+              .values("venta__sesion_caja_id").annotate(t=Sum("diferencia"))):
+        tot[d["venta__sesion_caja_id"]] += d["t"] or 0
+    return [{"venta__sesion_caja_id": k, "total": v} for k, v in tot.items()]
+
+
+def _efectivo_devoluciones(dev_qs):
+    """(salió, entró) en efectivo por devoluciones y cambios, con la regla del
+    cierre de caja (caja.desglose_turno):
+      salió = devoluciones reembolsadas en efectivo + diferencias de cambios
+              que se le devolvieron al cliente en efectivo.
+      entró = diferencias de cambios que el cliente pagó en efectivo.
+    Un cambio sin diferencia no mueve plata: antes se restaba entero.
+    """
+    def suma(qs, campo):
+        return qs.aggregate(t=Sum(campo))["t"] or Decimal("0")
+
+    reembolso = suma(dev_qs.filter(tipo="devolucion", metodo_devolucion="efectivo"), REEMBOLSADO)
+    cambios = dev_qs.filter(tipo="cambio", metodo_pago_diferencia="efectivo")
+    devolver = suma(cambios.filter(tipo_diferencia="devolver"), "diferencia")
+    cobrar = suma(cambios.filter(tipo_diferencia="cobrar"), "diferencia")
+    return reembolso + devolver, cobrar
+
+
 class ResumenDiarioView(APIView):
     permission_classes = [EsAdminSupervisorOCajero]
 
@@ -302,7 +337,7 @@ class ResumenDiarioView(APIView):
 
         total_ventas       = ventas_qs.aggregate(t=Sum("total"))["t"]         or Decimal("0")
         total_gastos       = gastos_qs.aggregate(t=Sum("monto"))["t"]         or Decimal("0")
-        total_devoluciones = dev_qs.aggregate(t=Sum("total_devuelto"))["t"]   or Decimal("0")
+        total_devoluciones = dev_qs.aggregate(t=Sum(IMPACTO_VENTAS))["t"]   or Decimal("0")
 
         dev_por_metodo = dev_qs.values("metodo_devolucion").annotate(total=Sum(REEMBOLSADO), cantidad=Count("id"))
 
@@ -353,7 +388,9 @@ class ResumenDiarioView(APIView):
         mx_ef    = PagoVenta.objects.filter(venta__in=mixto_qs, metodo="efectivo").aggregate(t=Sum("monto"))["t"] or Decimal("0")
         mx_lg    = mixto_qs.exclude(id__in=ids_con).aggregate(t=Sum("total"))["t"] or Decimal("0")
         ventas_ef = ventas_ef_base + bono_ef + mx_ef + mx_lg
-        dev_ef    = dev_qs.filter(metodo_devolucion="efectivo").aggregate(t=Sum(REEMBOLSADO))["t"] or Decimal("0")
+        dev_ef, cambios_ef = _efectivo_devoluciones(dev_qs)
+        # Solo los gastos pagados en efectivo salen de la caja.
+        gastos_ef = gastos_qs.filter(metodo_pago="efectivo").aggregate(t=Sum("monto"))["t"] or Decimal("0")
 
         abonos_ef_qs = MovimientoCaja.objects.filter(
             tipo__in=["abono_separado", "abono_credito"],
@@ -407,9 +444,10 @@ class ResumenDiarioView(APIView):
             "cuadre_efectivo": {
                 "ventas_ef":        float(ventas_ef),
                 "abonos_ef":        float(abonos_ef),
-                "gastos_ef":        float(total_gastos),
+                "cambios_ef":       float(cambios_ef),
+                "gastos_ef":        float(gastos_ef),
                 "dev_ef":           float(dev_ef),
-                "efectivo_esperado": float(ventas_ef + abonos_ef - total_gastos - dev_ef),
+                "efectivo_esperado": float(ventas_ef + abonos_ef + cambios_ef - gastos_ef - dev_ef),
             },
             "advertencia_cajas_abiertas": _cajas_abiertas(request, tienda_id, str(fecha)),
         })
@@ -441,7 +479,7 @@ class ResumenMensualView(APIView):
 
         total_mes        = ventas_qs.aggregate(t=Sum("total"))["t"]       or Decimal("0")
         gastos_mes       = gastos_qs.aggregate(t=Sum("monto"))["t"]       or Decimal("0")
-        devoluciones_mes = dev_qs.aggregate(t=Sum("total_devuelto"))["t"] or Decimal("0")
+        devoluciones_mes = dev_qs.aggregate(t=Sum(IMPACTO_VENTAS))["t"] or Decimal("0")
 
         por_dia = (
             ventas_qs.annotate(dia=TruncDate("created_at", tzinfo=TZ))
@@ -456,7 +494,7 @@ class ResumenMensualView(APIView):
         )
         devoluciones_por_dia = (
             dev_qs.annotate(dia=TruncDate("created_at", tzinfo=TZ))
-            .values("dia").annotate(total=Sum("total_devuelto"), cantidad=Count("id")).order_by("dia")
+            .values("dia").annotate(total=Sum(IMPACTO_VENTAS), cantidad=Count("id")).order_by("dia")
         )
 
         # Métodos de pago del mes: por medio real (mixtas repartidas).
@@ -493,7 +531,7 @@ class ResumenMensualView(APIView):
         v_ant, g_ant, d_ant = scope_qs(request, v_ant, g_ant, d_ant, tienda_id=tienda_id)
         total_ant  = v_ant.aggregate(t=Sum("total"))["t"]          or Decimal("0")
         gastos_ant = g_ant.aggregate(t=Sum("monto"))["t"]          or Decimal("0")
-        dev_ant    = d_ant.aggregate(t=Sum("total_devuelto"))["t"] or Decimal("0")
+        dev_ant    = d_ant.aggregate(t=Sum(IMPACTO_VENTAS))["t"] or Decimal("0")
 
         return Response({
             "anio":               int(anio),
@@ -603,7 +641,7 @@ class ResumenAnualView(APIView):
 
         total_anio        = ventas_qs.aggregate(t=Sum("total"))["t"]       or Decimal("0")
         gastos_anio       = gastos_qs.aggregate(t=Sum("monto"))["t"]       or Decimal("0")
-        devoluciones_anio = dev_qs.aggregate(t=Sum("total_devuelto"))["t"] or Decimal("0")
+        devoluciones_anio = dev_qs.aggregate(t=Sum(IMPACTO_VENTAS))["t"] or Decimal("0")
 
         por_mes_ventas = {
             v["mes"].month: v
@@ -618,7 +656,7 @@ class ResumenAnualView(APIView):
         por_mes_devoluciones = {
             d["mes"].month: float(d["total"])
             for d in dev_qs.annotate(mes=TruncMonth("created_at", tzinfo=TZ))
-            .values("mes").annotate(total=Sum("total_devuelto"))
+            .values("mes").annotate(total=Sum(IMPACTO_VENTAS))
         }
 
         meses = []
@@ -702,7 +740,7 @@ class ResumenRangoView(APIView):
         # ── Totales ────────────────────────────────────────────
         total_ventas       = ventas_qs.aggregate(t=Sum("total"))["t"]       or Decimal("0")
         total_gastos       = gastos_qs.aggregate(t=Sum("monto"))["t"]       or Decimal("0")
-        total_devoluciones = dev_qs.aggregate(t=Sum("total_devuelto"))["t"] or Decimal("0")
+        total_devoluciones = dev_qs.aggregate(t=Sum(IMPACTO_VENTAS))["t"] or Decimal("0")
         num_ventas         = ventas_qs.count()
         ticket_promedio    = float(total_ventas / num_ventas) if num_ventas > 0 else 0.0
 
@@ -730,7 +768,7 @@ class ResumenRangoView(APIView):
 
         prev_ventas    = float(pv_qs.aggregate(t=Sum("total"))["t"]       or 0)
         prev_gastos    = float(pg_qs.aggregate(t=Sum("monto"))["t"]       or 0)
-        prev_devs      = float(pd_qs.aggregate(t=Sum("total_devuelto"))["t"] or 0)
+        prev_devs      = float(pd_qs.aggregate(t=Sum(IMPACTO_VENTAS))["t"] or 0)
         prev_num_ventas = pv_qs.count()
         prev_ticket    = prev_ventas / prev_num_ventas if prev_num_ventas > 0 else 0.0
         prev_utilidad  = prev_ventas - prev_devs - prev_gastos
@@ -830,7 +868,7 @@ class ResumenRangoView(APIView):
         # Devoluciones por tienda
         dev_tienda = {
             d["venta__tienda_id"]: float(d["t"] or 0)
-            for d in dev_qs.values("venta__tienda_id").annotate(t=Sum("total_devuelto"))
+            for d in dev_qs.values("venta__tienda_id").annotate(t=Sum(IMPACTO_VENTAS))
         }
         comparativo_tiendas = []
         for t in tiendas_raw:
@@ -867,8 +905,9 @@ class ResumenRangoView(APIView):
         ventas_ef   = float(ventas_ef_base + bono_ef + mx_ef_r + mx_lg_r)
         gastos_ef   = float(gastos_qs.filter(metodo_pago="efectivo").aggregate(t=Sum("monto"))["t"] or 0)
         abonos_ef   = float(abonos_qs.filter(metodo_pago="efectivo").aggregate(t=Sum("monto"))["t"] or 0)
-        dev_ef      = float(dev_qs.filter(tipo="devolucion", metodo_devolucion="efectivo").aggregate(t=Sum(REEMBOLSADO))["t"] or 0)
-        efectivo_esp = ventas_ef + abonos_ef - gastos_ef - dev_ef
+        _dev, _cob  = _efectivo_devoluciones(dev_qs)
+        dev_ef, cambios_ef = float(_dev), float(_cob)
+        efectivo_esp = ventas_ef + abonos_ef + cambios_ef - gastos_ef - dev_ef
 
         # ── Cierres en el período ──────────────────────────────
         cierres_qs = SesionCaja.objects.filter(
@@ -983,6 +1022,7 @@ class ResumenRangoView(APIView):
                 "abonos_efectivo": abonos_ef,
                 "gastos_efectivo": gastos_ef,
                 "devoluciones_efectivo": dev_ef,
+                "cambios_efectivo": cambios_ef,
                 "efectivo_esperado": efectivo_esp,
             },
             "cierres_periodo": cierres_periodo,
@@ -1106,7 +1146,7 @@ class EstadoResultadosView(APIView):
         total_impuestos  = agg_v["impuestos"]  or Decimal("0")
         num_ventas       = agg_v["num"]        or 0
 
-        agg_d = dev_qs.aggregate(total=Sum("total_devuelto"), num=Count("id"))
+        agg_d = dev_qs.aggregate(total=Sum(IMPACTO_VENTAS), num=Count("id"))
         total_devoluciones = agg_d["total"] or Decimal("0")
         num_devoluciones   = agg_d["num"]   or 0
 
@@ -1242,7 +1282,7 @@ class ComparativoTiendasView(APIView):
         dev_map = {
             r["tienda_id"]: r
             for r in dev_qs.values("tienda_id").annotate(
-                total_devuelto=Sum("total_devuelto"),
+                total_devuelto=Sum(IMPACTO_VENTAS),
                 num_devoluciones=Count("id"),
             )
         }
@@ -1394,7 +1434,7 @@ class VentasPorEmpleadoView(APIView):
             d["empleado_id"]: d
             for d in dev_qs.values("empleado_id").annotate(
                 num_dev   = Count("id"),
-                total_dev = Sum("total_devuelto"),
+                total_dev = Sum(IMPACTO_VENTAS),
             )
         }
 
@@ -1498,7 +1538,7 @@ class PuntoEquilibrioView(APIView):
 
         # ── Ingresos netos ────────────────────────────────────
         ventas_brutas      = ventas_qs.aggregate(t=Sum("total"))["t"]          or Decimal("0")
-        total_devoluciones = dev_qs.aggregate(t=Sum("total_devuelto"))["t"]    or Decimal("0")
+        total_devoluciones = dev_qs.aggregate(t=Sum(IMPACTO_VENTAS))["t"]    or Decimal("0")
         ingresos_netos     = ventas_brutas - total_devoluciones
 
         # ── COGS ──────────────────────────────────────────────
@@ -1637,9 +1677,7 @@ class FlujoCajaView(APIView):
         # ── Devoluciones por sesión ───────────────────────────
         dev_map = {
             d["venta__sesion_caja_id"]: float(d["total"] or 0)
-            for d in Devolucion.objects.filter(
-                venta__sesion_caja_id__in=sesion_ids, estado="procesada"
-            ).values("venta__sesion_caja_id").annotate(total=Sum("total_devuelto"))
+            for d in _plata_devuelta_por_sesion(sesion_ids)
         }
 
         # ── Construir resultado sesión a sesión ───────────────
@@ -2163,7 +2201,7 @@ class ExportarContabilidadView(APIView):
         total_impuestos  = agg_v["impuestos"]  or Decimal("0")
         num_ventas       = agg_v["num"]        or 0
 
-        agg_d = dev_qs.aggregate(total=Sum("total_devuelto"), num=Count("id"))
+        agg_d = dev_qs.aggregate(total=Sum(IMPACTO_VENTAS), num=Count("id"))
         total_devoluciones = agg_d["total"] or Decimal("0")
         num_devoluciones   = agg_d["num"]   or 0
         ingresos_netos     = ventas_brutas - total_devoluciones
@@ -2255,9 +2293,7 @@ class ExportarContabilidadView(APIView):
         }
         dev_map = {
             d["venta__sesion_caja_id"]: float(d["total"] or 0)
-            for d in Devolucion.objects.filter(
-                venta__sesion_caja_id__in=sesion_ids, estado="procesada"
-            ).values("venta__sesion_caja_id").annotate(total=Sum("total_devuelto"))
+            for d in _plata_devuelta_por_sesion(sesion_ids)
         }
 
         sesiones = []
@@ -2301,3 +2337,30 @@ class ExportarContabilidadView(APIView):
             },
             "sesiones": sesiones,
         }
+
+
+# ── Panel del Dashboard (celular): día, mes o año en una consulta ──
+class PanelContabilidadView(APIView):
+    """
+    GET reportes/panel/?tipo=dia|mes|anio&fecha=YYYY-MM-DD&tienda_id=
+    [fecha] es cualquier día dentro del período (por defecto hoy).
+    Ver contabilidad/panel.py.
+    """
+    permission_classes = [EsAdminOSupervisor]
+
+    def get(self, request):
+        from datetime import date as _date
+        from .panel import construir_panel
+
+        tipo = request.query_params.get("tipo", "dia")
+        if tipo not in ("dia", "mes", "anio"):
+            return Response({"error": "tipo debe ser dia, mes o anio."}, status=400)
+        hoy = timezone.localdate()
+        try:
+            fecha = _date.fromisoformat(request.query_params.get("fecha") or str(hoy))
+        except ValueError:
+            return Response({"error": "fecha inválida (YYYY-MM-DD)."}, status=400)
+        tienda_id = request.query_params.get("tienda_id") or None
+        data = construir_panel(request, tipo, fecha, tienda_id, hoy)
+        data["advertencia_cajas_abiertas"] = _cajas_abiertas(request, tienda_id, data["hasta"])
+        return Response(data)

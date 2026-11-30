@@ -30,6 +30,20 @@ _DE_PAGO = {"efectivo": "efectivo", "tarjeta": "tarjeta", "transferencia": "tran
             "bono": "bono", "devolucion": "cambio", "nota_credito": "cambio"}
 
 
+def _por_grupo(qs, campo, suma, cuenta) -> dict:
+    """{grupo: (total, cantidad)}. Sin [campo], un solo grupo None.
+
+    Ojo: `.values()` sin campos NO agrupa (devuelve una fila por registro), y
+    al meterlas en un dict con la misma clave solo quedaba la última venta.
+    Por eso sin agrupación se usa `aggregate`.
+    """
+    if not campo:
+        r = qs.aggregate(t=Sum(suma), n=Count(cuenta, distinct=True))
+        return {None: (r["t"] or CERO, r["n"] or 0)} if r["n"] else {}
+    return {r[campo]: (r["t"] or CERO, r["n"])
+            for r in qs.values(campo).annotate(t=Sum(suma), n=Count(cuenta, distinct=True))}
+
+
 def ventas_por_metodo(ventas_qs, por: str | None = None) -> dict:
     """
     [por]: campo de Venta para agrupar ("sesion_caja_id", "empleado_id"...).
@@ -62,20 +76,17 @@ def ventas_por_metodo(ventas_qs, por: str | None = None) -> dict:
               .annotate(t=Sum("monto"), n=Count("venta_id", distinct=True))):
         sumar(grupo(r, pref), _DE_PAGO.get(r["metodo"], "efectivo"), r["t"], r["n"])
     con_pagos = PagoVenta.objects.filter(venta__in=mixtas).values("venta_id")
-    for r in (mixtas.exclude(id__in=con_pagos)
-              .values(*campos()).annotate(t=Sum("total"), n=Count("id"))):
-        sumar(grupo(r), "efectivo", r["t"], r["n"])
+    for g, (t, n) in _por_grupo(mixtas.exclude(id__in=con_pagos), por, "total", "id").items():
+        sumar(g, "efectivo", t, n)
 
     # 3) Bono + otro medio: la parte del bono a "bono", el resto a su medio.
     for medio in ("efectivo", "tarjeta", "transferencia"):
         qs = ventas_qs.filter(metodo_pago=f"bono_{medio}")
-        totales = {grupo(r): (r["t"] or CERO, r["n"])
-                   for r in qs.values(*campos()).annotate(t=Sum("total"), n=Count("id"))}
-        bonos = {grupo(r, pref): r["t"] or CERO
-                 for r in (PagoVenta.objects.filter(venta__in=qs, metodo="bono")
-                           .values(*([pref + por] if por else [])).annotate(t=Sum("monto")))}
+        totales = _por_grupo(qs, por, "total", "id")
+        bonos = _por_grupo(PagoVenta.objects.filter(venta__in=qs, metodo="bono"),
+                           pref + por if por else None, "monto", "venta_id")
         for g, (t, n) in totales.items():
-            b = bonos.get(g, CERO)
+            b = bonos.get(g, (CERO, 0))[0]
             sumar(g, medio, t - b, n)
             sumar(g, "bono", b, n if b else 0)
 

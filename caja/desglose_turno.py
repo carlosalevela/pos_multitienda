@@ -20,6 +20,38 @@ CERO = Decimal("0")
 METODOS = ("efectivo", "tarjeta", "transferencia")
 
 
+def partes_de_venta(v) -> dict:
+    """
+    Cuánto de una venta entró por cada medio: {efectivo, tarjeta,
+    transferencia, bono}. Usa los pagos ya cargados (prefetch "pagos").
+
+    Una venta mixta o con bono NO entró completa por un solo medio: antes los
+    reportes le sumaban el total a su cuenta (Nequi recibía también la parte
+    en efectivo) o dejaban por fuera la parte por transferencia.
+    """
+    total = v.total or CERO
+    r = {"efectivo": CERO, "tarjeta": CERO, "transferencia": CERO, "bono": CERO}
+    m = v.metodo_pago
+    pagos = list(v.pagos.all())
+    if m in METODOS:
+        r[m] = total
+    elif m == "bono":
+        r["bono"] = total
+    elif m == "mixto":
+        if not pagos:              # ventas viejas sin pagos guardados
+            r["efectivo"] = total
+        for p in pagos:
+            if p.metodo in r:
+                r[p.metodo] += p.monto
+    elif m.startswith("bono_"):
+        parte_bono = sum((p.monto for p in pagos if p.metodo == "bono"), CERO)
+        r["bono"] = parte_bono
+        otro = m[len("bono_"):]
+        if otro in METODOS:
+            r[otro] = total - parte_bono
+    return r
+
+
 def _suma(qs, campo="monto"):
     return qs.aggregate(t=Sum(campo))["t"] or CERO
 

@@ -179,8 +179,14 @@ class DocumentoTrabajador(models.Model):
     testigos = models.CharField(max_length=200, blank=True)
     # Memorandos hechos en el sistema: con esto se vuelve a sacar el PDF.
     motivo = models.CharField(max_length=80, blank=True)
-    hechos = models.TextField(blank=True)
+    hechos = models.TextField(blank=True)           # lo propio del caso
     numero = models.PositiveIntegerField(default=0)
+    # Memorando con el formato de la empresa. Si vienen vacíos (memorandos
+    # viejos), la app arma el texto con el modelo del motivo.
+    asunto = models.CharField(max_length=200, blank=True)
+    lugar = models.CharField(max_length=150, blank=True)
+    cuerpo = models.TextField(blank=True)           # párrafos, separados por línea en blanco
+    solicitudes = models.TextField(blank=True)      # una por línea
     creado_por = models.ForeignKey("usuarios.Empleado", on_delete=models.SET_NULL,
                                    null=True, blank=True, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)

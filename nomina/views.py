@@ -735,6 +735,7 @@ def documento_json(d):
         "tipo_texto": dict(TIPOS_DOCUMENTO).get(d.tipo, d.tipo), "fecha": d.fecha,
         "detalle": d.detalle, "firma": d.firma, "testigos": d.testigos,
         "motivo": d.motivo, "hechos": d.hechos, "numero": d.numero,
+        "asunto": d.asunto, "lugar": d.lugar, "cuerpo": d.cuerpo, "solicitudes": d.solicitudes,
         "archivos": [{"id": a.id, "nombre": a.nombre, "content_type": a.content_type,
                       "size_kb": a.size_kb} for a in d.archivos.all()],
     }
@@ -764,11 +765,13 @@ def _datos_documento(d, parcial=False):
         if d["firma"] not in dict(FIRMAS):
             raise ValidationError({"firma": "Estado de firma no válido."})
         r["firma"] = d["firma"]
-    for campo, largo in (("detalle", 255), ("testigos", 200), ("motivo", 80)):
+    for campo, largo in (("detalle", 255), ("testigos", 200), ("motivo", 80),
+                         ("asunto", 200), ("lugar", 150)):
         if campo in d:
             r[campo] = " ".join(str(d.get(campo) or "").split())[:largo]
-    if "hechos" in d:
-        r["hechos"] = str(d.get("hechos") or "").strip()[:4000]
+    for campo, largo in (("hechos", 4000), ("cuerpo", 8000), ("solicitudes", 2000)):
+        if campo in d:
+            r[campo] = str(d.get(campo) or "").replace("\r\n", "\n").strip()[:largo]
     if r.get("firma") == "negado" and len([x for x in r.get("testigos", "").split(",") if x.strip()]) < 2:
         raise ValidationError({"testigos": "Si se negó a firmar, escribe los nombres de dos testigos."})
     return r

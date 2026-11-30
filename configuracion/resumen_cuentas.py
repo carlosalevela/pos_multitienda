@@ -38,13 +38,18 @@ def totales_por_cuenta(tienda, sesion=None):
         tot[cuenta_id] = tot.get(cuenta_id, 0.0) + float(monto)
 
     # ── Ventas ────────────────────────────────────────────
+    # A la cuenta va solo la parte pagada por transferencia o tarjeta. Antes
+    # se sumaba el total: una venta mixta de $25.000 ($11.000 en efectivo y
+    # $14.000 por Nequi) le cargaba los $25.000 a Nequi.
+    from caja.desglose_turno import partes_de_venta
     qv = Venta.objects.filter(
         tienda=tienda, estado="completada", cuenta_destino__isnull=False,
-    )
+    ).prefetch_related("pagos")
     if sesion is not None:
         qv = qv.filter(sesion_caja=sesion)
-    for r in qv.values("cuenta_destino_id").annotate(t=Sum("total")):
-        add(r["cuenta_destino_id"], r["t"])
+    for v in qv:
+        partes = partes_de_venta(v)
+        add(v.cuenta_destino_id, partes["transferencia"] + partes["tarjeta"])
 
     # ── Abonos de separado no-efectivo ────────────────────
     # Se leen del abono mismo y no del movimiento de caja: una transferencia

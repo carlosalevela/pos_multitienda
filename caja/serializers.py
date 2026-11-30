@@ -641,12 +641,15 @@ class SesionCajaSerializer(serializers.ModelSerializer):
             Venta.objects
             .filter(sesion_caja=obj, estado="completada")
             .select_related("cliente", "empleado", "cuenta_destino")
-            .prefetch_related("detalles__producto")
+            .prefetch_related("detalles__producto", "pagos")
             .order_by("created_at")
         )
+        from caja.desglose_turno import partes_de_venta
         result = []
         for v in ventas:
-            hora = v.created_at.strftime("%H:%M") if v.created_at else ""
+            # Hora de Colombia (antes salía en UTC, 5 horas corrida).
+            hora = timezone.localtime(v.created_at).strftime("%H:%M") if v.created_at else ""
+            partes = partes_de_venta(v)
             cliente = ""
             if v.cliente:
                 cliente = f"{v.cliente.nombre} {getattr(v.cliente, 'apellido', '')}".strip()
@@ -668,6 +671,10 @@ class SesionCajaSerializer(serializers.ModelSerializer):
                 "cuenta_nombre":  v.cuenta_destino.nombre if v.cuenta_destino else None,
                 "cuenta_tipo":    v.cuenta_destino.tipo if v.cuenta_destino else None,
                 "total":          float(v.total),
+                "monto_efectivo":      float(partes["efectivo"]),
+                "monto_tarjeta":       float(partes["tarjeta"]),
+                "monto_transferencia": float(partes["transferencia"]),
+                "monto_bono":          float(partes["bono"]),
                 "productos":      productos,
             })
         return result

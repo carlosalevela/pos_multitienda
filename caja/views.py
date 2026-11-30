@@ -389,8 +389,11 @@ class ResumenCierreView(APIView):
         neto_dev_efectivo  = dev_efectivo + cambios_devolver - cambios_cobrar
 
         # Ventas detalle (productos por transacción)
+        from .desglose_turno import partes_de_venta
         ventas_detalle = []
-        for v in base_v.select_related("cliente", "empleado").prefetch_related("detalles__producto").order_by("created_at"):
+        for v in (base_v.select_related("cliente", "empleado", "cuenta_destino")
+                  .prefetch_related("detalles__producto", "pagos").order_by("created_at")):
+            partes = partes_de_venta(v)
             hora = timezone.localtime(v.created_at).strftime("%H:%M") if v.created_at else ""
             cliente = ""
             if v.cliente:
@@ -410,7 +413,13 @@ class ResumenCierreView(APIView):
                 "hora":           hora,
                 "cliente":        cliente or "Consumidor Final",
                 "metodo_pago":    v.metodo_pago,
+                "cuenta_nombre":  v.cuenta_destino.nombre if v.cuenta_destino else None,
+                "cuenta_tipo":    v.cuenta_destino.tipo if v.cuenta_destino else None,
                 "total":          float(v.total),
+                "monto_efectivo":      float(partes["efectivo"]),
+                "monto_tarjeta":       float(partes["tarjeta"]),
+                "monto_transferencia": float(partes["transferencia"]),
+                "monto_bono":          float(partes["bono"]),
                 "productos":      productos,
             })
 
@@ -488,6 +497,10 @@ class ResumenCierreView(APIView):
                 "bono_efectivo":      float(v_bono_ef),
                 "mixto":             float(v_mixto),
                 "mixto_efectivo":    float(v_mixto_cash - v_bono_ef),
+                "mixto_tarjeta":     float(PagoVenta.objects.filter(venta__in=mixto_qs, metodo="tarjeta")
+                                           .aggregate(t=Sum("monto"))["t"] or Decimal("0")),
+                "mixto_transferencia": float(PagoVenta.objects.filter(venta__in=mixto_qs, metodo="transferencia")
+                                             .aggregate(t=Sum("monto"))["t"] or Decimal("0")),
                 "bono":              float(v_bono_puro),
                 "bono_num":          int(base_v.filter(metodo_pago="bono").count()),
                 "bono_dif_bono_parte": float(bono_ef_bono_part + bono_tar_bono_part + bono_tra_bono_part),
@@ -886,10 +899,13 @@ class EnviarPdfWhatsAppView(APIView):
         # 2 — Texto: Cierre de Turno v3
         try:
             base_v = Venta.objects.filter(sesion_caja=sesion, estado="completada")
-            _v_ef  = base_v.filter(metodo_pago="efectivo").aggregate(t=Sum("total"))["t"] or Decimal("0")
-            _v_tar = base_v.filter(metodo_pago__in=["tarjeta", "bono_tarjeta"]).aggregate(t=Sum("total"))["t"] or Decimal("0")
-            _v_tra = base_v.filter(metodo_pago__in=["transferencia", "bono_transferencia"]).aggregate(t=Sum("total"))["t"] or Decimal("0")
-            _v_mix = base_v.filter(metodo_pago__in=["mixto", "bono_efectivo"]).aggregate(t=Sum("total"))["t"] or Decimal("0")
+            # Por medio real, igual que la v5 (antes la v3 dejaba fuera las mixtas).
+            from ventas.metodos import ventas_por_metodo as _vpm
+            _g = _vpm(base_v).get(None, {})
+            _v_ef  = _g["efectivo"]["total"] if _g else Decimal("0")
+            _v_tar = _g["tarjeta"]["total"] if _g else Decimal("0")
+            _v_tra = _g["transferencia"]["total"] if _g else Decimal("0")
+            _v_mix = Decimal("0")
             _num_v = base_v.count()
 
             from django.utils import timezone as _tz

@@ -21,6 +21,7 @@ from core.permissions import (
 )
 from devoluciones.models import Devolucion, REEMBOLSADO
 from productos.models import MovimientoInventario
+from ventas.metodos import lista_por_metodo, ventas_por_metodo
 from ventas.models import DetalleVenta, PagoVenta, Venta
 
 from .models import CATEGORIAS_SOLO_ADMIN, Gasto, clave_categoria
@@ -303,25 +304,11 @@ class ResumenDiarioView(APIView):
         total_gastos       = gastos_qs.aggregate(t=Sum("monto"))["t"]         or Decimal("0")
         total_devoluciones = dev_qs.aggregate(t=Sum("total_devuelto"))["t"]   or Decimal("0")
 
-        por_metodo_raw = ventas_qs.values("metodo_pago").annotate(total=Sum("total"), cantidad=Count("id"))
         dev_por_metodo = dev_qs.values("metodo_devolucion").annotate(total=Sum(REEMBOLSADO), cantidad=Count("id"))
 
-        # Normaliza bono_efectivo → efectivo, bono_tarjeta → tarjeta, etc.
-        def _norm(mp):
-            if mp == "bono_efectivo":        return "efectivo"
-            if mp == "bono_tarjeta":         return "tarjeta"
-            if mp == "bono_transferencia":   return "transferencia"
-            if (mp or "").startswith("bono"): return "bono"
-            return mp or "efectivo"
-
-        _mmap: dict = {}
-        for v in por_metodo_raw:
-            m = _norm(v["metodo_pago"])
-            if m not in _mmap:
-                _mmap[m] = {"total": Decimal("0"), "cantidad": 0}
-            _mmap[m]["total"]    += Decimal(str(v["total"] or 0))
-            _mmap[m]["cantidad"] += v["cantidad"]
-        por_metodo = [{"metodo": m, **vals} for m, vals in _mmap.items()]
+        # Por medio de pago real: las mixtas repartidas y la parte del bono
+        # aparte (ventas.metodos, la misma regla de los cierres).
+        por_metodo = lista_por_metodo(ventas_qs)
 
         gastos_por_categoria = []
         if request.user.rol != "cajero":
@@ -472,27 +459,10 @@ class ResumenMensualView(APIView):
             .values("dia").annotate(total=Sum("total_devuelto"), cantidad=Count("id")).order_by("dia")
         )
 
-        # Métodos de pago del mes (normalizados)
-        def _norm(mp):
-            if mp == "bono_efectivo":         return "efectivo"
-            if mp == "bono_tarjeta":          return "tarjeta"
-            if mp == "bono_transferencia":    return "transferencia"
-            if (mp or "").startswith("bono"): return "bono"
-            return mp or "efectivo"
-
-        por_metodo_raw = ventas_qs.values("metodo_pago").annotate(
-            total=Sum("total"), cantidad=Count("id")
-        )
-        _mmap: dict = {}
-        for v in por_metodo_raw:
-            m = _norm(v["metodo_pago"])
-            if m not in _mmap:
-                _mmap[m] = {"total": Decimal("0"), "cantidad": 0}
-            _mmap[m]["total"]    += Decimal(str(v["total"] or 0))
-            _mmap[m]["cantidad"] += v["cantidad"]
+        # Métodos de pago del mes: por medio real (mixtas repartidas).
         metodos_pago_mes = [
-            {"metodo": m, "total": float(vals["total"]), "cantidad": vals["cantidad"]}
-            for m, vals in _mmap.items()
+            {"metodo": f["metodo"], "total": float(f["total"]), "cantidad": f["cantidad"]}
+            for f in lista_por_metodo(ventas_qs)
         ]
 
         # Top 5 productos del mes
@@ -784,25 +754,10 @@ class ResumenRangoView(APIView):
             .order_by("dia")
         )
 
-        # ── Métodos de pago ────────────────────────────────────
-        def _norm(mp):
-            if mp == "bono_efectivo":         return "efectivo"
-            if mp == "bono_tarjeta":          return "tarjeta"
-            if mp == "bono_transferencia":    return "transferencia"
-            if (mp or "").startswith("bono"): return "bono"
-            return mp or "efectivo"
-
-        _pm_raw = ventas_qs.values("metodo_pago").annotate(total=Sum("total"), cantidad=Count("id"))
-        _mmap: dict = {}
-        for v in _pm_raw:
-            m = _norm(v["metodo_pago"])
-            if m not in _mmap:
-                _mmap[m] = {"total": Decimal("0"), "cantidad": 0}
-            _mmap[m]["total"]    += Decimal(str(v["total"] or 0))
-            _mmap[m]["cantidad"] += v["cantidad"]
+        # ── Métodos de pago: por medio real (mixtas repartidas) ──
         por_metodo = [
-            {"metodo": m, "total": float(vals["total"]), "cantidad": vals["cantidad"]}
-            for m, vals in sorted(_mmap.items(), key=lambda x: -x[1]["total"])
+            {"metodo": f["metodo"], "total": float(f["total"]), "cantidad": f["cantidad"]}
+            for f in lista_por_metodo(ventas_qs)
         ]
 
         # ── Gastos por categoría ───────────────────────────────
@@ -1457,6 +1412,10 @@ class VentasPorEmpleadoView(APIView):
                 "total": float(row["total_dia"] or 0),
             })
 
+        # Por medio real: la parte de cada medio de las ventas mixtas y
+        # con bono va a su medio (antes "mixto" era una columna aparte).
+        medios_emp = ventas_por_metodo(ventas_qs, por="empleado_id")
+
         empleados = []
         for r in data:
             total  = float(r["total_ventas"] or 0)
@@ -1473,11 +1432,12 @@ class VentasPorEmpleadoView(APIView):
                 "promedio_venta":      round(total / num, 2) if num else 0.0,
                 "venta_max":           float(r["venta_max"] or 0),
                 "venta_min":           float(r["venta_min"] or 0),
-                "ventas_efectivo":     float(r["ventas_efectivo"] or 0),
-                "ventas_tarjeta":      float(r["ventas_tarjeta"] or 0),
-                "ventas_transferencia":float(r["ventas_transf"] or 0),
-                "ventas_mixto":        float(r["ventas_mixto"] or 0),
-                "ventas_credito":      float(r["ventas_credito"] or 0),
+                "ventas_efectivo":     float(medios_emp[eid]["efectivo"]["total"]),
+                "ventas_tarjeta":      float(medios_emp[eid]["tarjeta"]["total"]),
+                "ventas_transferencia":float(medios_emp[eid]["transferencia"]["total"]),
+                "ventas_bono":         float(medios_emp[eid]["bono"]["total"]),
+                "ventas_mixto":        0.0,   # ya repartido en los medios
+                "ventas_credito":      float(medios_emp[eid]["credito"]["total"]),
                 "num_devoluciones":    dev.get("num_dev") or 0,
                 "total_devoluciones":  float(dev.get("total_dev") or 0),
                 "ventas_por_dia":      daily_map.get(eid, []),
@@ -1644,15 +1604,11 @@ class FlujoCajaView(APIView):
         sesion_ids = list(sesiones_qs.values_list("id", flat=True))
 
         # ── Ventas por sesión y método de pago ────────────────
-        ventas_raw = (
-            Venta.objects.filter(sesion_caja_id__in=sesion_ids, estado="completada")
-            .values("sesion_caja_id", "metodo_pago")
-            .annotate(total=Sum("total"))
-        )
-        ventas_map = {}
-        for v in ventas_raw:
-            sid = v["sesion_caja_id"]
-            ventas_map.setdefault(sid, {})[v["metodo_pago"]] = float(v["total"] or 0)
+        # Por medio real (mixtas repartidas; la parte de bonos no es plata).
+        _medios = ventas_por_metodo(
+            Venta.objects.filter(sesion_caja_id__in=sesion_ids, estado="completada"),
+            por="sesion_caja_id")
+        ventas_map = {sid: {m: float(v["total"]) for m, v in g.items()} for sid, g in _medios.items()}
 
         # ── Gastos por sesión ─────────────────────────────────
         gastos_map = {
@@ -1693,7 +1649,7 @@ class FlujoCajaView(APIView):
             v_efectivo      = vm.get("efectivo", 0)
             v_tarjeta       = vm.get("tarjeta", 0)
             v_transferencia = vm.get("transferencia", 0)
-            v_mixto         = vm.get("mixto", 0)
+            v_mixto         = 0.0   # ya repartido en efectivo/tarjeta/transferencia
             abonos          = abonos_map.get(s.id, 0)
             cambios_cobrar  = cambios_cobrar_map.get(s.id, 0)
             gastos          = gastos_map.get(s.id, 0)
@@ -2275,13 +2231,10 @@ class ExportarContabilidadView(APIView):
         )
         sesion_ids = list(sesiones_qs.values_list("id", flat=True))
 
-        ventas_raw = (
-            Venta.objects.filter(sesion_caja_id__in=sesion_ids, estado="completada")
-            .values("sesion_caja_id", "metodo_pago").annotate(total=Sum("total"))
-        )
-        ventas_map = {}
-        for v in ventas_raw:
-            ventas_map.setdefault(v["sesion_caja_id"], {})[v["metodo_pago"]] = float(v["total"] or 0)
+        _medios = ventas_por_metodo(
+            Venta.objects.filter(sesion_caja_id__in=sesion_ids, estado="completada"),
+            por="sesion_caja_id")
+        ventas_map = {sid: {m: float(v["total"]) for m, v in g.items()} for sid, g in _medios.items()}
 
         gastos_map = {
             g["sesion_caja_id"]: float(g["total"] or 0)
@@ -2311,7 +2264,7 @@ class ExportarContabilidadView(APIView):
         for s in sesiones_qs:
             vm  = ventas_map.get(s.id, {})
             vef = vm.get("efectivo", 0); vtar = vm.get("tarjeta", 0)
-            vtr = vm.get("transferencia", 0); vmx = vm.get("mixto", 0)
+            vtr = vm.get("transferencia", 0); vmx = 0.0   # mixtas ya repartidas
             ab  = abonos_map.get(s.id, 0)
             cc  = cambios_cobrar_map.get(s.id, 0)
             gas = gastos_map.get(s.id, 0)

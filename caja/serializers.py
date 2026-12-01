@@ -41,6 +41,11 @@ class SesionCajaListaSerializer(serializers.ModelSerializer):
         return None
 
     def get_monto_esperado(self, obj):
+        # Turno cerrado: lo que el cierre guardó. Recalcularlo con las reglas
+        # de hoy lo descuadra con lo contado y la diferencia (turnos #69 y #70
+        # se cerraron cuando el efectivo de "bono + efectivo" no se contaba).
+        if obj.estado == "cerrada" and obj.monto_final_sistema is not None:
+            return float(obj.monto_final_sistema)
         from ventas.models import PagoVenta, Venta
         from contabilidad.models import Gasto
         from devoluciones.models import Devolucion
@@ -361,6 +366,11 @@ class SesionCajaResumenSerializer(serializers.ModelSerializer):
     # ── cuadre ───────────────────────────────────────────────
 
     def get_monto_esperado(self, obj):
+        # Turno cerrado: lo que el cierre guardó. Recalcularlo con las reglas
+        # de hoy lo descuadra con lo contado y la diferencia (turnos #69 y #70
+        # se cerraron cuando el efectivo de "bono + efectivo" no se contaba).
+        if obj.estado == "cerrada" and obj.monto_final_sistema is not None:
+            return float(obj.monto_final_sistema)
         from ventas.models import PagoVenta, Venta
         from contabilidad.models import Gasto
 
@@ -459,6 +469,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
     ingresos_sep_transferencia = serializers.SerializerMethodField()
     num_ingresos_sep           = serializers.SerializerMethodField()
     monto_esperado           = serializers.SerializerMethodField()
+    desglose_efectivo        = serializers.SerializerMethodField()
     cuentas_resumen              = serializers.SerializerMethodField()
     compra_bonos_efectivo        = serializers.SerializerMethodField()
     compra_bonos_tarjeta         = serializers.SerializerMethodField()
@@ -496,7 +507,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
             "num_abonos",
             "ingresos_sep_efectivo", "ingresos_sep_tarjeta",
             "ingresos_sep_transferencia", "num_ingresos_sep",
-            "monto_esperado", "cuentas_resumen",
+            "monto_esperado", "desglose_efectivo", "cuentas_resumen",
             "compra_bonos_efectivo", "compra_bonos_tarjeta",
             "compra_bonos_transferencia", "compra_bonos_total", "num_compra_bonos",
             "compra_bonos_detalle",
@@ -872,31 +883,75 @@ class SesionCajaSerializer(serializers.ModelSerializer):
 
     # ── Monto esperado ────────────────────────────────────────
 
+    def _piezas_efectivo(self, obj) -> dict:
+        """Lo que entra y sale del cajón en el turno; el esperado es su suma."""
+        if not hasattr(self, "_piezas_cache"):
+            from ventas.models import PagoVenta, Venta
+            from contabilidad.models import Gasto
+
+            def vsum(qs): return qs.aggregate(t=Sum("total"))["t"] or Decimal("0")
+            def agg(qs):  return qs.aggregate(t=Sum("monto"))["t"]  or Decimal("0")
+
+            base_v     = Venta.objects.filter(sesion_caja=obj, estado="completada")
+            v_ef       = vsum(base_v.filter(metodo_pago="efectivo"))
+            mixto      = base_v.filter(metodo_pago="mixto")
+            ids_con    = PagoVenta.objects.filter(venta__in=mixto).values("venta_id")
+            v_mx_ef    = PagoVenta.objects.filter(venta__in=mixto, metodo="efectivo").aggregate(t=Sum("monto"))["t"] or Decimal("0")
+            v_mx_lg    = mixto.exclude(id__in=ids_con).aggregate(t=Sum("total"))["t"] or Decimal("0")
+            bono_ef_qs = base_v.filter(metodo_pago="bono_efectivo")
+            bono_ef_t  = bono_ef_qs.aggregate(t=Sum("total"))["t"] or Decimal("0")
+            bono_ef_b  = PagoVenta.objects.filter(venta__in=bono_ef_qs, metodo="bono").aggregate(t=Sum("monto"))["t"] or Decimal("0")
+            dev, cobrar, devolver = (Decimal(str(x)) for x in self._dev_cache_all(obj)[:3])
+            movs = obj.movimientos
+            self._piezas_cache = {
+                "base":     obj.monto_inicial or Decimal("0"),
+                "ventas":   v_ef + v_mx_ef + v_mx_lg + (bono_ef_t - bono_ef_b),
+                "abonos":   agg(movs.filter(tipo__in=["abono_separado", "abono_credito"], metodo_pago="efectivo")),
+                "ingresos": agg(movs.filter(tipo="ingreso_manual", metodo_pago="efectivo")),
+                "cambios":  cobrar,
+                "gastos":   agg(Gasto.objects.filter(sesion_caja=obj, metodo_pago="efectivo")),
+                "devuelto": dev + devolver,
+                "cancelaciones": agg(movs.filter(tipo="cancelacion_separado", metodo_pago="efectivo")),
+            }
+        return self._piezas_cache
+
     def get_monto_esperado(self, obj):
-        from ventas.models import PagoVenta, Venta
+        # Turno cerrado: lo que el cierre guardó. Recalcularlo con las reglas
+        # de hoy lo descuadra con lo contado y la diferencia (turnos #69 y #70
+        # se cerraron cuando el efectivo de "bono + efectivo" no se contaba).
+        if obj.estado == "cerrada" and obj.monto_final_sistema is not None:
+            return float(obj.monto_final_sistema)
+        p = self._piezas_efectivo(obj)
+        return float(p["base"] + p["ventas"] + p["abonos"] + p["ingresos"] + p["cambios"]
+                     - p["gastos"] - p["devuelto"] - p["cancelaciones"])
+
+    def get_desglose_efectivo(self, obj):
+        """
+        De dónde sale el efectivo esperado y cómo se pagaron las ventas, para
+        la tarjeta de caja: "Ventas $120.000" junto a "Esperado $144.000" no
+        se entendía sin ver que solo $44.000 fueron en efectivo.
+        """
         from contabilidad.models import Gasto
+        from ventas.models import Venta
+        from .desglose_turno import partes_de_venta
 
-        def vsum(qs): return qs.aggregate(t=Sum("total"))["t"] or Decimal("0")
-        def agg(qs):  return qs.aggregate(t=Sum("monto"))["t"]  or Decimal("0")
-
-        base_v     = Venta.objects.filter(sesion_caja=obj, estado="completada")
-        v_ef       = vsum(base_v.filter(metodo_pago="efectivo"))
-        mixto      = base_v.filter(metodo_pago="mixto")
-        ids_con    = PagoVenta.objects.filter(venta__in=mixto).values("venta_id")
-        v_mx_ef    = PagoVenta.objects.filter(venta__in=mixto, metodo="efectivo").aggregate(t=Sum("monto"))["t"] or Decimal("0")
-        v_mx_lg    = mixto.exclude(id__in=ids_con).aggregate(t=Sum("total"))["t"] or Decimal("0")
-        v_mx       = v_mx_ef + v_mx_lg
-        bono_ef_qs = base_v.filter(metodo_pago="bono_efectivo")
-        bono_ef_t  = bono_ef_qs.aggregate(t=Sum("total"))["t"] or Decimal("0")
-        bono_ef_b  = PagoVenta.objects.filter(venta__in=bono_ef_qs, metodo="bono").aggregate(t=Sum("monto"))["t"] or Decimal("0")
-        v_bono_ef  = bono_ef_t - bono_ef_b
-        g_ef    = agg(Gasto.objects.filter(sesion_caja=obj, metodo_pago="efectivo"))
-        a_ef    = agg(obj.movimientos.filter(tipo="abono_separado",      metodo_pago="efectivo"))
-        ac_ef   = agg(obj.movimientos.filter(tipo="abono_credito",        metodo_pago="efectivo"))
-        cs_ef   = agg(obj.movimientos.filter(tipo="cancelacion_separado", metodo_pago="efectivo"))
-        im_ef   = agg(obj.movimientos.filter(tipo="ingreso_manual",       metodo_pago="efectivo"))
-        dev_ef  = self._dev_efectivo_neto(obj)
-        return float(obj.monto_inicial + v_ef + v_mx + v_bono_ef + a_ef + ac_ef + im_ef - g_ef - dev_ef - cs_ef)
+        medios = {"efectivo": Decimal("0"), "tarjeta": Decimal("0"),
+                  "transferencia": Decimal("0"), "bono": Decimal("0")}
+        total = Decimal("0")
+        for v in Venta.objects.filter(sesion_caja=obj, estado="completada").prefetch_related("pagos"):
+            total += v.total or 0
+            for k, x in partes_de_venta(v).items():
+                medios[k] += x
+        # A crédito, o la parte cubierta con lo devuelto en un cambio.
+        medios["otros"] = total - sum(medios.values())
+        gastos = Gasto.objects.filter(sesion_caja=obj)
+        g_total = gastos.aggregate(t=Sum("monto"))["t"] or Decimal("0")
+        p = self._piezas_efectivo(obj)
+        return {
+            "ventas": {k: float(x) for k, x in medios.items()},
+            "gastos": {"efectivo": float(p["gastos"]), "otros": float(g_total - p["gastos"])},
+            "esperado": {k: float(x) for k, x in p.items()},
+        }
 
 
 class AbrirCajaSerializer(serializers.Serializer):

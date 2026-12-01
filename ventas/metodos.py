@@ -99,3 +99,31 @@ def lista_por_metodo(ventas_qs) -> list[dict]:
     filas = [{"metodo": m, "total": v["total"], "cantidad": v["cantidad"]}
              for m, v in g.items() if v["total"]]
     return sorted(filas, key=lambda f: -f["total"])
+
+
+# ── Bonos: compra de bonos vs. bonos redimidos ────────────────
+#
+# Vender un bono NO es una venta todavía: es plata que entra y que la clienta
+# gasta después. Antes los reportes la sumaban a "vendido", y cuando la
+# clienta compraba con el bono se sumaba otra vez (doble).
+# Regla (la misma del cierre de caja):
+#   • "Vendido" = solo productos, también los pagados con bono
+#     (eso es "bonos redimidos", el medio "bono").
+#   • "Compra de bonos" (bonos vendidos) va aparte: entra en la plata nueva
+#     y en el efectivo de la caja, pero no en lo vendido ni en la ganancia.
+
+def separar_bonos(ventas_qs):
+    """(ventas de productos, ventas que fueron compra de un bono)."""
+    return (ventas_qs.filter(bono_generado__isnull=True),
+            ventas_qs.filter(bono_generado__isnull=False))
+
+
+def resumen_bonos_vendidos(bonos_qs) -> dict:
+    """{total, cantidad, por_metodo: [{metodo, total, cantidad}]} en float."""
+    agg = bonos_qs.aggregate(t=Sum("total"), n=Count("id"))
+    return {
+        "total": float(agg["t"] or 0),
+        "cantidad": agg["n"] or 0,
+        "por_metodo": [{"metodo": f["metodo"], "total": float(f["total"]), "cantidad": f["cantidad"]}
+                       for f in lista_por_metodo(bonos_qs)],
+    }

@@ -70,13 +70,17 @@ class VentaSerializer(serializers.ModelSerializer):
     cuenta_destino_nombre = serializers.SerializerMethodField()
     cuenta_destino_tipo   = serializers.SerializerMethodField()
     bono_info             = serializers.SerializerMethodField()
+    # Si la venta fue la compra de un bono: su código (no es venta de productos).
+    bono_vendido          = serializers.SerializerMethodField()
+    # "abierta" / "cerrada": con la caja cerrada ya no se puede anular.
+    sesion_estado         = serializers.SerializerMethodField()
 
     class Meta:
         model  = Venta
         fields = [
             "id", "numero_factura",
             "tienda", "tienda_nombre",
-            "sesion_caja", "cliente", "cliente_nombre",
+            "sesion_caja", "sesion_estado", "cliente", "cliente_nombre",
             "empleado", "empleado_nombre",
             "subtotal", "descuento_total", "impuesto_total",
             "total", "metodo_pago",
@@ -84,7 +88,7 @@ class VentaSerializer(serializers.ModelSerializer):
             "a_credito",
             "monto_recibido", "vuelto",
             "estado", "observaciones",
-            "created_at", "detalles", "pagos", "bono_info"
+            "created_at", "detalles", "pagos", "bono_info", "bono_vendido",
         ]
         read_only_fields = [
             "id", "numero_factura", "empleado",
@@ -108,8 +112,20 @@ class VentaSerializer(serializers.ModelSerializer):
     def get_cuenta_destino_tipo(self, obj):
         return obj.cuenta_destino.get_tipo_display() if obj.cuenta_destino else None
 
+    def get_bono_vendido(self, obj):
+        from django.core.exceptions import ObjectDoesNotExist
+        try:
+            b = obj.bono_generado
+        except ObjectDoesNotExist:
+            return None
+        return {"codigo": b.codigo} if b else None
+
+    def get_sesion_estado(self, obj):
+        return obj.sesion_caja.estado if obj.sesion_caja_id else None
+
     def get_bono_info(self, obj):
-        uso = obj.usos_bono.select_related('bono').first()
+        # .all() aprovecha el prefetch de la lista (antes: 2 consultas por venta).
+        uso = min(obj.usos_bono.all(), key=lambda u: u.pk, default=None)
         if not uso:
             return None
         return {

@@ -104,6 +104,14 @@ class ProductoSerializer(_ProductoInventarioMixin, serializers.ModelSerializer):
         inv = self._get_inventario(obj)
         return float(inv.stock_minimo) if inv else 0.0
 
+    def validate_codigo_barras(self, value):
+        """Se permiten códigos repetidos: hay almacenes que usan un mismo
+        código para todos los productos de un precio (todos los de $44.900
+        llevan el mismo). Al escanearlo, la caja muestra los productos con ese
+        código y se elige uno. Solo se quitan los espacios de los lados."""
+        v = (value or "").strip()
+        return v or value
+
     def validate_precio_mayoreo(self, value):
         # En PATCH puede venir solo precio_mayoreo sin precio_venta:
         # se usa el precio_venta actual del objeto como referencia.
@@ -127,11 +135,14 @@ class ProductoSimpleSerializer(_ProductoInventarioMixin, serializers.ModelSerial
     maneja_mayoreo = serializers.SerializerMethodField()
     umbral_mayoreo = serializers.SerializerMethodField()
     alerta_stock   = serializers.SerializerMethodField()
+    # Para distinguir productos con el mismo nombre (p. ej. al escanear un
+    # código que tienen varios).
+    categoria_nombre = serializers.CharField(source="categoria.nombre", read_only=True, default="")
 
     class Meta:
         model  = Producto
         fields = [
-            "id", "nombre", "codigo_barras",
+            "id", "nombre", "codigo_barras", "categoria_nombre",
             "precio_venta", "precio_mayoreo",
             "maneja_mayoreo", "umbral_mayoreo",
             "aplica_impuesto", "porcentaje_impuesto",

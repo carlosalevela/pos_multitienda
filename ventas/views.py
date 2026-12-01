@@ -3,7 +3,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Count, F, Sum
+from django.db.models import Count, F, Prefetch, Sum
 from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.permissions import IsAuthenticated
@@ -12,6 +12,7 @@ from rest_framework.views import APIView
 
 from contabilidad.models import Gasto
 from core.permissions import EsAdmin, EsAdminOSupervisor, es_superadmin, get_empresa, scope_qs
+from bonos.models import UsoBono
 from caja.models import SesionCaja
 from devoluciones.models import Devolucion, DetalleDevolucion
 from productos.models import Inventario, MovimientoInventario
@@ -203,9 +204,14 @@ class VentaListView(generics.ListAPIView):
     def get_queryset(self):
         from django.utils.timezone import localdate
         user = self.request.user
+        # Todo lo que pide el serializer, de una vez (antes ~3 consultas por
+        # venta: bono usado, producto/categoría de cada detalle y cuenta).
         qs   = Venta.objects.select_related(
-            "cliente", "empleado", "tienda", "sesion_caja"
-        ).prefetch_related("detalles", "pagos")
+            "cliente", "empleado", "tienda", "sesion_caja", "cuenta_destino", "bono_generado"
+        ).prefetch_related(
+            "detalles__producto__categoria", "pagos",
+            Prefetch("usos_bono", queryset=UsoBono.objects.select_related("bono")),
+        )
 
         qs = scope_qs(self.request, qs, campo_empresa="tienda__empresa")
 
@@ -529,6 +535,7 @@ class CarteraView(APIView):
             "cliente_id":      None,
             "cliente_nombre":  "",
             "limite_credito":  Decimal("0"),
+            "telefono":        "",
             "deuda_total":     Decimal("0"),
             "ventas":          [],
         })
@@ -545,6 +552,7 @@ class CarteraView(APIView):
                 row["cliente_id"]     = v.cliente_id
                 row["cliente_nombre"] = f"{v.cliente.nombre} {v.cliente.apellido}"
                 row["limite_credito"] = v.cliente.limite_credito
+                row["telefono"]       = v.cliente.telefono or ""
             row["deuda_total"] += saldo
             row["ventas"].append({
                 "id":              v.id,
@@ -567,6 +575,9 @@ class CarteraView(APIView):
                 "deuda_total":       float(deuda),
                 "credito_disponible": float(data["limite_credito"] - deuda),
                 "num_facturas":      len(data["ventas"]),
+                "telefono":          data["telefono"],
+                # La factura pendiente más vieja: desde cuándo debe.
+                "desde":             min((x["fecha"] for x in data["ventas"]), default=None),
                 "ventas":            data["ventas"],
             })
 

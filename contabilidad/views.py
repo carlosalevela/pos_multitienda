@@ -21,7 +21,7 @@ from core.permissions import (
 )
 from devoluciones.models import Devolucion, IMPACTO_VENTAS, REEMBOLSADO
 from productos.models import MovimientoInventario
-from ventas.metodos import lista_por_metodo, ventas_por_metodo
+from ventas.metodos import lista_por_metodo, resumen_bonos_vendidos, separar_bonos, ventas_por_metodo
 from ventas.models import DetalleVenta, PagoVenta, Venta
 
 from .models import CATEGORIAS_SOLO_ADMIN, Gasto, clave_categoria
@@ -86,7 +86,7 @@ def _cajas_abiertas(request, tienda_id, fecha_fin):
             "sesion_id": s.id,
             "tienda":    s.tienda.nombre,
             "empleado":  f"{s.empleado.nombre} {s.empleado.apellido}" if s.empleado else "—",
-            "desde":     s.fecha_apertura.strftime("%H:%M"),
+            "desde":     timezone.localtime(s.fecha_apertura).strftime("%H:%M"),
         }
         for s in qs
     ]
@@ -331,6 +331,9 @@ class ResumenDiarioView(APIView):
         ventas_qs, gastos_qs, dev_qs = scope_qs(
             request, ventas_qs, gastos_qs, dev_qs, tienda_id=tienda_id
         )
+        # Compra de bonos aparte: no es venta (ver ventas.metodos.separar_bonos).
+        ventas_todas = ventas_qs
+        ventas_qs, bonos_qs = separar_bonos(ventas_todas)
 
         if request.user.rol == "cajero":
             gastos_qs = gastos_qs.filter(visibilidad='todos')
@@ -378,12 +381,12 @@ class ResumenDiarioView(APIView):
         )
 
         # cuadre de efectivo — incluye bono_efectivo (porción ef) y mixto (porción ef)
-        ventas_ef_base = ventas_qs.filter(metodo_pago="efectivo").aggregate(t=Sum("total"))["t"] or Decimal("0")
+        ventas_ef_base = ventas_todas.filter(metodo_pago="efectivo").aggregate(t=Sum("total"))["t"] or Decimal("0")
         bono_ef  = PagoVenta.objects.filter(
-            venta__in=ventas_qs.filter(metodo_pago="bono_efectivo"),
+            venta__in=ventas_todas.filter(metodo_pago="bono_efectivo"),
             metodo="efectivo",
         ).aggregate(t=Sum("monto"))["t"] or Decimal("0")
-        mixto_qs = ventas_qs.filter(metodo_pago="mixto")
+        mixto_qs = ventas_todas.filter(metodo_pago="mixto")
         ids_con  = PagoVenta.objects.filter(venta__in=mixto_qs).values("venta_id")
         mx_ef    = PagoVenta.objects.filter(venta__in=mixto_qs, metodo="efectivo").aggregate(t=Sum("monto"))["t"] or Decimal("0")
         mx_lg    = mixto_qs.exclude(id__in=ids_con).aggregate(t=Sum("total"))["t"] or Decimal("0")
@@ -406,6 +409,7 @@ class ResumenDiarioView(APIView):
         return Response({
             "fecha":              str(fecha),
             "total_ventas":       float(total_ventas),
+            "bonos_vendidos":     resumen_bonos_vendidos(bonos_qs),
             "num_ventas":         ventas_qs.count(),
             "total_gastos":       float(total_gastos),
             "total_devoluciones": float(total_devoluciones),
@@ -476,6 +480,9 @@ class ResumenMensualView(APIView):
         ventas_qs, gastos_qs, dev_qs = scope_qs(
             request, ventas_qs, gastos_qs, dev_qs, tienda_id=tienda_id
         )
+        # Compra de bonos aparte: no es venta (ver ventas.metodos.separar_bonos).
+        ventas_todas = ventas_qs
+        ventas_qs, bonos_qs = separar_bonos(ventas_todas)
 
         total_mes        = ventas_qs.aggregate(t=Sum("total"))["t"]       or Decimal("0")
         gastos_mes       = gastos_qs.aggregate(t=Sum("monto"))["t"]       or Decimal("0")
@@ -529,6 +536,7 @@ class ResumenMensualView(APIView):
             estado="procesada", created_at__year=anio_ant, created_at__month=mes_ant
         )
         v_ant, g_ant, d_ant = scope_qs(request, v_ant, g_ant, d_ant, tienda_id=tienda_id)
+        v_ant = separar_bonos(v_ant)[0]
         total_ant  = v_ant.aggregate(t=Sum("total"))["t"]          or Decimal("0")
         gastos_ant = g_ant.aggregate(t=Sum("monto"))["t"]          or Decimal("0")
         dev_ant    = d_ant.aggregate(t=Sum(IMPACTO_VENTAS))["t"] or Decimal("0")
@@ -537,6 +545,7 @@ class ResumenMensualView(APIView):
             "anio":               int(anio),
             "mes":                int(mes),
             "total_ventas":       float(total_mes),
+            "bonos_vendidos":     resumen_bonos_vendidos(bonos_qs),
             "total_gastos":       float(gastos_mes),
             "total_devoluciones": float(devoluciones_mes),
             "total_neto":         float(total_mes - devoluciones_mes),
@@ -638,6 +647,9 @@ class ResumenAnualView(APIView):
         ventas_qs, gastos_qs, dev_qs = scope_qs(
             request, ventas_qs, gastos_qs, dev_qs, tienda_id=tienda_id
         )
+        # Compra de bonos aparte: no es venta (ver ventas.metodos.separar_bonos).
+        ventas_todas = ventas_qs
+        ventas_qs, bonos_qs = separar_bonos(ventas_todas)
 
         total_anio        = ventas_qs.aggregate(t=Sum("total"))["t"]       or Decimal("0")
         gastos_anio       = gastos_qs.aggregate(t=Sum("monto"))["t"]       or Decimal("0")
@@ -678,6 +690,7 @@ class ResumenAnualView(APIView):
         return Response({
             "anio":               anio,
             "total_ventas":       float(total_anio),
+            "bonos_vendidos":     resumen_bonos_vendidos(bonos_qs),
             "total_gastos":       float(gastos_anio),
             "total_devoluciones": float(devoluciones_anio),
             "total_neto":         float(total_anio - devoluciones_anio),
@@ -736,6 +749,9 @@ class ResumenRangoView(APIView):
         ventas_qs, gastos_qs, dev_qs = scope_qs(
             request, ventas_qs, gastos_qs, dev_qs, tienda_id=tienda_id
         )
+        # Compra de bonos aparte: no es venta (ver ventas.metodos.separar_bonos).
+        ventas_todas = ventas_qs
+        ventas_qs, bonos_qs = separar_bonos(ventas_todas)
 
         # ── Totales ────────────────────────────────────────────
         total_ventas       = ventas_qs.aggregate(t=Sum("total"))["t"]       or Decimal("0")
@@ -765,6 +781,7 @@ class ResumenRangoView(APIView):
         pv_qs, pg_qs, pd_qs = scope_qs(
             request, pv_qs, pg_qs, pd_qs, tienda_id=tienda_id
         )
+        pv_qs = separar_bonos(pv_qs)[0]
 
         prev_ventas    = float(pv_qs.aggregate(t=Sum("total"))["t"]       or 0)
         prev_gastos    = float(pg_qs.aggregate(t=Sum("monto"))["t"]       or 0)
@@ -893,12 +910,12 @@ class ResumenRangoView(APIView):
             })
 
         # ── Cuadre de efectivo ─────────────────────────────────
-        ventas_ef_base = ventas_qs.filter(metodo_pago="efectivo").aggregate(t=Sum("total"))["t"] or Decimal("0")
+        ventas_ef_base = ventas_todas.filter(metodo_pago="efectivo").aggregate(t=Sum("total"))["t"] or Decimal("0")
         bono_ef  = PagoVenta.objects.filter(
-            venta__in=ventas_qs.filter(metodo_pago="bono_efectivo"),
+            venta__in=ventas_todas.filter(metodo_pago="bono_efectivo"),
             metodo="efectivo",
         ).aggregate(t=Sum("monto"))["t"] or Decimal("0")
-        mixto_qs_r = ventas_qs.filter(metodo_pago="mixto")
+        mixto_qs_r = ventas_todas.filter(metodo_pago="mixto")
         ids_con_r  = PagoVenta.objects.filter(venta__in=mixto_qs_r).values("venta_id")
         mx_ef_r    = PagoVenta.objects.filter(venta__in=mixto_qs_r, metodo="efectivo").aggregate(t=Sum("monto"))["t"] or Decimal("0")
         mx_lg_r    = mixto_qs_r.exclude(id__in=ids_con_r).aggregate(t=Sum("total"))["t"] or Decimal("0")
@@ -941,6 +958,7 @@ class ResumenRangoView(APIView):
             # ── Totales ────────────────────────────────────────
             "total_ventas":       float(total_ventas),
             "num_ventas":         num_ventas,
+            "bonos_vendidos":     resumen_bonos_vendidos(bonos_qs),
             "ticket_promedio":    ticket_promedio,
             "total_gastos":       float(total_gastos),
             "total_devoluciones": float(total_devoluciones),
@@ -1127,6 +1145,9 @@ class EstadoResultadosView(APIView):
             request, ventas_qs, dev_qs, gastos_qs, mov_qs,
             tienda_id=tienda_id,
         )
+        # Compra de bonos aparte: no es venta (ver ventas.metodos.separar_bonos).
+        ventas_todas = ventas_qs
+        ventas_qs, bonos_qs = separar_bonos(ventas_todas)
         # DetalleVenta no tiene tienda directo, se maneja aparte
         detalles_qs = scope_qs(
             request, detalles_qs, campo_empresa="venta__tienda__empresa"
@@ -1210,6 +1231,7 @@ class EstadoResultadosView(APIView):
                 "ingresos_netos":     float(ingresos_netos),
                 "impuestos_cobrados": float(total_impuestos),
                 "num_ventas":         num_ventas,
+                "bonos_vendidos":     resumen_bonos_vendidos(bonos_qs),
                 "num_devoluciones":   num_devoluciones,
             },
             "costo_ventas":    float(cogs),
@@ -1267,6 +1289,9 @@ class ComparativoTiendasView(APIView):
         ventas_qs, dev_qs, gastos_qs, mov_qs = scope_qs(
             request, ventas_qs, dev_qs, gastos_qs, mov_qs,
         )
+        # Compra de bonos aparte: no es venta (ver ventas.metodos.separar_bonos).
+        ventas_todas = ventas_qs
+        ventas_qs, bonos_qs = separar_bonos(ventas_todas)
         detalles_qs = scope_qs(request, detalles_qs, campo_empresa="venta__tienda__empresa")
 
         _dec = DecimalField(max_digits=15, decimal_places=2)
@@ -1314,8 +1339,23 @@ class ComparativoTiendasView(APIView):
             )
         }
 
+        # Compra de bonos por tienda (aparte de lo vendido).
+        bonos_map = {
+            r["tienda_id"]: (float(r["t"] or 0), r["n"])
+            for r in bonos_qs.values("tienda_id").annotate(t=Sum("total"), n=Count("id"))
+        }
+        # Todas las tiendas de la empresa, también las que no vendieron: antes
+        # una tienda con gastos y sin ventas no salía y su pérdida se perdía.
+        from tiendas.models import Tienda
+        todas = scope_qs(request, Tienda.objects.all(), campo_empresa="empresa")
+        if tienda_id_f := request.query_params.get("tienda_id"):
+            todas = todas.filter(id=tienda_id_f)
+        nombres = dict(todas.values_list("id", "nombre"))
+        ids = set(nombres) | set(ventas_map) | set(gastos_map) | set(dev_map) | set(bonos_map)
+
         tiendas = []
-        for tid, vd in ventas_map.items():
+        for tid in ids:
+            vd = ventas_map.get(tid, {"tienda__nombre": nombres.get(tid, "—"), "ventas_brutas": 0, "num_ventas": 0})
             ventas_brutas   = float(vd["ventas_brutas"] or 0)
             devuelto        = float(dev_map.get(tid, {}).get("total_devuelto") or 0)
             ingresos_netos  = ventas_brutas - devuelto
@@ -1338,10 +1378,13 @@ class ComparativoTiendasView(APIView):
                 "perdida_averias":    perdida_averias,
                 "utilidad_operativa": utilidad,
                 "num_ventas":         vd["num_ventas"] or 0,
+                "ticket":             round(ventas_brutas / vd["num_ventas"], 2) if vd["num_ventas"] else 0.0,
                 "num_devoluciones":   dev_map.get(tid, {}).get("num_devoluciones") or 0,
+                "bonos_vendidos":     bonos_map.get(tid, (0.0, 0))[0],
+                "num_bonos_vendidos": bonos_map.get(tid, (0.0, 0))[1],
             })
 
-        tiendas.sort(key=lambda x: x["utilidad_operativa"], reverse=True)
+        tiendas.sort(key=lambda x: (x["utilidad_operativa"], x["ventas_brutas"]), reverse=True)
 
         def _sum(key):
             return round(sum(t[key] for t in tiendas), 2)
@@ -1359,6 +1402,7 @@ class ComparativoTiendasView(APIView):
             "perdida_averias":    _sum("perdida_averias"),
             "utilidad_operativa": _sum("utilidad_operativa"),
             "num_ventas":         _sum("num_ventas"),
+            "bonos_vendidos":     _sum("bonos_vendidos"),
         }
 
         return Response({
@@ -1387,6 +1431,11 @@ class VentasPorEmpleadoView(APIView):
             created_at__date__gte=fecha_ini, created_at__date__lte=fecha_fin,
         )
         ventas_qs = scope_qs(request, ventas_qs, tienda_id=tienda_id)
+        # Compra de bonos aparte: no es venta (ver ventas.metodos.separar_bonos).
+        ventas_todas = ventas_qs
+        ventas_qs, bonos_qs = separar_bonos(ventas_todas)
+        bonos_emp = {r["empleado_id"]: (float(r["t"] or 0), r["n"])
+                     for r in bonos_qs.values("empleado_id").annotate(t=Sum("total"), n=Count("id"))}
 
         _dec = DecimalField(max_digits=12, decimal_places=2)
 
@@ -1478,6 +1527,9 @@ class VentasPorEmpleadoView(APIView):
                 "ventas_bono":         float(medios_emp[eid]["bono"]["total"]),
                 "ventas_mixto":        0.0,   # ya repartido en los medios
                 "ventas_credito":      float(medios_emp[eid]["credito"]["total"]),
+                # Compra de bonos que hizo este vendedor (no entra en total_ventas).
+                "bonos_vendidos_total":    bonos_emp.get(eid, (0.0, 0))[0],
+                "bonos_vendidos_cantidad": bonos_emp.get(eid, (0.0, 0))[1],
                 "num_devoluciones":    dev.get("num_dev") or 0,
                 "total_devoluciones":  float(dev.get("total_dev") or 0),
                 "ventas_por_dia":      daily_map.get(eid, []),
@@ -1530,6 +1582,9 @@ class PuntoEquilibrioView(APIView):
         ventas_qs, dev_qs, gastos_qs = scope_qs(
             request, ventas_qs, dev_qs, gastos_qs, tienda_id=tienda_id,
         )
+        # Compra de bonos aparte: no es venta (ver ventas.metodos.separar_bonos).
+        ventas_todas = ventas_qs
+        ventas_qs, bonos_qs = separar_bonos(ventas_todas)
         detalles_qs = scope_qs(request, detalles_qs, campo_empresa="venta__tienda__empresa")
         if tienda_id:
             detalles_qs = detalles_qs.filter(venta__tienda_id=tienda_id)
@@ -1614,12 +1669,22 @@ class PuntoEquilibrioView(APIView):
 # ── Flujo de Caja ─────────────────────────────────────────────
 class FlujoCajaView(APIView):
     """
-    Flujo de caja real basado en sesiones de caja cerradas/abiertas.
-    Cada sesión muestra entradas (ventas + abonos), salidas (gastos +
-    devoluciones) y la diferencia al cierre.
+    Flujo de caja por turno, con las mismas reglas del cierre de caja
+    (caja.desglose_turno / SesionCajaSerializer):
+      • Ventas de productos y compra de bonos van aparte; lo pagado con bonos
+        no es plata nueva (se informa como "bonos_redimidos").
+      • Abonos = a separados y a créditos; también los ingresos manuales.
+      • Cambios y devoluciones cuentan en el turno en que se HICIERON (su hora
+        entre la apertura y el cierre), no en el turno de la venta original.
+      • Por medio: efectivo (lo que va al cajón) y otros (tarjeta, transferencia).
+      • Fechas en hora de Colombia (antes un turno abierto después de las 7 p. m.
+        salía con la fecha del día siguiente).
+      • Faltantes y sobrantes por separado: un sobrante no tapa un faltante.
     Parámetros: fecha_ini, fecha_fin (ISO), tienda_id (opcional).
     """
     permission_classes = [EsAdminOSupervisor]
+
+    MEDIOS = ("efectivo", "tarjeta", "transferencia")
 
     def get(self, request):
         today     = timezone.localdate()
@@ -1630,118 +1695,206 @@ class FlujoCajaView(APIView):
         err = _validar_rango(fecha_ini, fecha_fin)
         if err:
             return err
+        return Response(self.construir(request, fecha_ini, fecha_fin, tienda_id))
+
+    def construir(self, request, fecha_ini, fecha_fin, tienda_id):
+        """Los datos del flujo (la pantalla y el Excel usan los mismos)."""
+        from collections import defaultdict
+        from ventas.metodos import separar_bonos
 
         sesiones_qs = SesionCaja.objects.filter(
             fecha_apertura__date__gte=fecha_ini,
             fecha_apertura__date__lte=fecha_fin,
         ).select_related("tienda", "empleado").order_by("fecha_apertura")
+        sesiones_qs = scope_qs(request, sesiones_qs, campo_empresa="tienda__empresa", tienda_id=tienda_id)
+        sesiones = list(sesiones_qs)
+        ids = [s.id for s in sesiones]
+        M = self.MEDIOS
 
-        sesiones_qs = scope_qs(
-            request, sesiones_qs,
-            campo_empresa="tienda__empresa", tienda_id=tienda_id,
-        )
+        def medios():
+            return {m: Decimal("0") for m in M}
 
-        sesion_ids = list(sesiones_qs.values_list("id", flat=True))
+        # ── Ventas: productos y compra de bonos, por medio real ──
+        ventas = Venta.objects.filter(sesion_caja_id__in=ids, estado="completada")
+        productos, bonos = separar_bonos(ventas)
+        v_prod = ventas_por_metodo(productos, por="sesion_caja_id")
+        v_bono = ventas_por_metodo(bonos, por="sesion_caja_id")
 
-        # ── Ventas por sesión y método de pago ────────────────
-        # Por medio real (mixtas repartidas; la parte de bonos no es plata).
-        _medios = ventas_por_metodo(
-            Venta.objects.filter(sesion_caja_id__in=sesion_ids, estado="completada"),
-            por="sesion_caja_id")
-        ventas_map = {sid: {m: float(v["total"]) for m, v in g.items()} for sid, g in _medios.items()}
+        # ── Movimientos de caja (abonos, ingresos, cancelaciones) ──
+        movs = defaultdict(lambda: defaultdict(medios))
+        for r in (MovimientoCaja.objects.filter(sesion_id__in=ids,
+                  tipo__in=["abono_separado", "abono_credito", "ingreso_manual", "cancelacion_separado"])
+                  .values("sesion_id", "tipo", "metodo_pago").annotate(t=Sum("monto"))):
+            if r["metodo_pago"] in M:
+                clave = {"abono_separado": "abonos", "abono_credito": "abonos",
+                         "ingreso_manual": "ingresos", "cancelacion_separado": "cancelaciones"}[r["tipo"]]
+                movs[r["sesion_id"]][clave][r["metodo_pago"]] += r["t"] or 0
 
-        # ── Gastos por sesión ─────────────────────────────────
-        gastos_map = {
-            g["sesion_caja_id"]: float(g["total"] or 0)
-            for g in Gasto.objects.filter(sesion_caja_id__in=sesion_ids)
-            .values("sesion_caja_id").annotate(total=Sum("monto"))
-        }
+        # ── Gastos por medio ──
+        gastos = defaultdict(medios)
+        gastos_otros = defaultdict(lambda: Decimal("0"))   # medios raros (no plata de caja)
+        for r in (Gasto.objects.filter(sesion_caja_id__in=ids)
+                  .values("sesion_caja_id", "metodo_pago").annotate(t=Sum("monto"))):
+            if r["metodo_pago"] in M:
+                gastos[r["sesion_caja_id"]][r["metodo_pago"]] += r["t"] or 0
+            else:
+                gastos_otros[r["sesion_caja_id"]] += r["t"] or 0
 
-        # ── Abonos por sesión (MovimientoCaja tipo abono_separado) ──
-        abonos_map = {
-            a["sesion_id"]: float(a["total"] or 0)
-            for a in MovimientoCaja.objects.filter(
-                sesion_id__in=sesion_ids, tipo="abono_separado"
-            ).values("sesion_id").annotate(total=Sum("monto"))
-        }
+        # ── Cambios y devoluciones: en el turno en que se hicieron ──
+        cambios = defaultdict(medios)     # diferencias que pagó el cliente
+        devuelto = defaultdict(medios)    # plata que salió al cliente
+        ahora = timezone.now()
+        por_tienda = defaultdict(list)
+        for s in sesiones:
+            por_tienda[s.tienda_id].append(s)
+        if sesiones:
+            desde = min(s.fecha_apertura for s in sesiones)
+            hasta = max((s.fecha_cierre or ahora) for s in sesiones)
+            devs = (Devolucion.objects.filter(tienda_id__in=list(por_tienda), estado="procesada",
+                                              created_at__gte=desde, created_at__lte=hasta)
+                    .annotate(reemb=REEMBOLSADO)
+                    .values("tienda_id", "created_at", "tipo", "tipo_diferencia", "diferencia",
+                            "metodo_pago_diferencia", "metodo_devolucion", "reemb"))
+            for d in devs:
+                s = next((x for x in por_tienda[d["tienda_id"]]
+                          if x.fecha_apertura <= d["created_at"] <= (x.fecha_cierre or ahora)), None)
+                if s is None:
+                    continue
+                if d["tipo"] == "devolucion":
+                    if d["metodo_devolucion"] in M:
+                        devuelto[s.id][d["metodo_devolucion"]] += d["reemb"] or 0
+                elif d["metodo_pago_diferencia"] in M:
+                    dif = d["diferencia"] or 0
+                    if d["tipo_diferencia"] == "cobrar":
+                        cambios[s.id][d["metodo_pago_diferencia"]] += dif
+                    elif d["tipo_diferencia"] == "devolver":
+                        devuelto[s.id][d["metodo_pago_diferencia"]] += dif
 
-        # ── Cambios cobrados por sesión (ingreso de diferencia en cambios) ──
-        cambios_cobrar_map = {
-            d["venta__sesion_caja_id"]: float(d["total"] or 0)
-            for d in Devolucion.objects.filter(
-                venta__sesion_caja_id__in=sesion_ids,
-                estado="procesada", tipo="cambio", tipo_diferencia="cobrar",
-            ).values("venta__sesion_caja_id").annotate(total=Sum("diferencia"))
-        }
+        def f(x):
+            return round(float(x or 0), 2)
 
-        # ── Devoluciones por sesión ───────────────────────────
-        dev_map = {
-            d["venta__sesion_caja_id"]: float(d["total"] or 0)
-            for d in _plata_devuelta_por_sesion(sesion_ids)
-        }
+        def de(grupo, sid):
+            g = grupo.get(sid, {})
+            return {m: Decimal(g.get(m, {}).get("total", 0) or 0) for m in M}
 
-        # ── Construir resultado sesión a sesión ───────────────
-        sesiones = []
-        for s in sesiones_qs:
-            vm              = ventas_map.get(s.id, {})
-            v_efectivo      = vm.get("efectivo", 0)
-            v_tarjeta       = vm.get("tarjeta", 0)
-            v_transferencia = vm.get("transferencia", 0)
-            v_mixto         = 0.0   # ya repartido en efectivo/tarjeta/transferencia
-            abonos          = abonos_map.get(s.id, 0)
-            cambios_cobrar  = cambios_cobrar_map.get(s.id, 0)
-            gastos          = gastos_map.get(s.id, 0)
-            devoluciones    = dev_map.get(s.id, 0)
+        filas = []
+        tot = defaultdict(lambda: Decimal("0"))
+        por_medio = medios()
+        por_concepto = defaultdict(lambda: Decimal("0"))
+        faltan, sobran = [], []
+        for s in sesiones:
+            vp, vb = de(v_prod, s.id), de(v_bono, s.id)
+            redimidos = Decimal(v_prod.get(s.id, {}).get("bono", {}).get("total", 0) or 0)
+            ab, ing = movs[s.id]["abonos"], movs[s.id]["ingresos"]
+            canc = movs[s.id]["cancelaciones"]
+            ca, dv, ga = cambios[s.id], devuelto[s.id], gastos[s.id]
 
-            total_entradas = v_efectivo + v_tarjeta + v_transferencia + v_mixto + abonos + cambios_cobrar
-            total_salidas  = gastos + devoluciones
+            ent = {m: vp[m] + vb[m] + ab[m] + ing[m] + ca[m] for m in M}
+            sal = {m: ga[m] + dv[m] + canc[m] for m in M}
+            entradas_total = sum(ent.values())
+            salidas_total = sum(sal.values()) + gastos_otros[s.id]
+            for m in M:
+                por_medio[m] += ent[m]
+            for k, g in (("ventas", vp), ("bonos_vendidos", vb), ("abonos", ab),
+                         ("ingresos", ing), ("cambios", ca)):
+                por_concepto[k] += sum(g.values())
+            por_concepto["bonos_redimidos"] += redimidos
 
-            sesiones.append({
-                "sesion_id":      s.id,
-                "fecha":          s.fecha_apertura.date().isoformat(),
-                "tienda_id":      s.tienda_id,
-                "tienda_nombre":  s.tienda.nombre,
-                "empleado": (
-                    f"{s.empleado.nombre} {s.empleado.apellido}" if s.empleado else None
-                ),
-                "monto_inicial":  float(s.monto_inicial),
+            base = s.monto_inicial or Decimal("0")
+            # Lo que debía haber en el cajón: el cierre guardado; si sigue
+            # abierta, base + efectivo que entró − efectivo que salió.
+            debia = (s.monto_final_sistema if s.estado == "cerrada" and s.monto_final_sistema is not None
+                     else base + ent["efectivo"] - sal["efectivo"])
+            dif = s.diferencia if s.estado == "cerrada" else None
+            if dif is not None and dif <= -1:
+                faltan.append((s.id, dif))
+            elif dif is not None and dif >= 1:
+                sobran.append((s.id, dif))
+
+            ap = timezone.localtime(s.fecha_apertura)
+            ci = timezone.localtime(s.fecha_cierre) if s.fecha_cierre else None
+            filas.append({
+                "sesion_id":     s.id,
+                "fecha":         ap.date().isoformat(),
+                "fecha_cierre":  ci.date().isoformat() if ci else None,
+                "hora_apertura": ap.strftime("%H:%M"),
+                "tienda_id":     s.tienda_id,
+                "tienda_nombre": s.tienda.nombre,
+                "empleado":      f"{s.empleado.nombre} {s.empleado.apellido}".strip() if s.empleado else None,
+                "monto_inicial": f(base),
+                "sin_base":      base == 0,
                 "entradas": {
-                    "ventas_efectivo":      v_efectivo,
-                    "ventas_tarjeta":       v_tarjeta,
-                    "ventas_transferencia": v_transferencia,
-                    "ventas_mixto":         v_mixto,
-                    "abonos":               abonos,
-                    "cambios_cobrar":       cambios_cobrar,
-                    "total":                round(total_entradas, 2),
+                    "total":    f(entradas_total),
+                    "efectivo": f(ent["efectivo"]),
+                    "otros":    f(ent["tarjeta"] + ent["transferencia"]),
+                    "detalle": {
+                        "ventas":         {m: f(vp[m]) for m in M},
+                        "bonos_vendidos": {m: f(vb[m]) for m in M},
+                        "abonos":         {m: f(ab[m]) for m in M},
+                        "ingresos":       {m: f(ing[m]) for m in M},
+                        "cambios":        {m: f(ca[m]) for m in M},
+                    },
+                    # Lo de antes (app sin actualizar).
+                    "ventas_efectivo":      f(vp["efectivo"] + vb["efectivo"]),
+                    "ventas_tarjeta":       f(vp["tarjeta"] + vb["tarjeta"]),
+                    "ventas_transferencia": f(vp["transferencia"] + vb["transferencia"]),
+                    "ventas_mixto":         0.0,
+                    "abonos":               f(sum(ab.values()) + sum(ing.values())),
+                    "cambios_cobrar":       f(sum(ca.values())),
                 },
+                "bonos_redimidos": f(redimidos),
                 "salidas": {
-                    "gastos":       gastos,
-                    "devoluciones": devoluciones,
-                    "total":        round(total_salidas, 2),
+                    "total":         f(salidas_total),
+                    "efectivo":      f(sal["efectivo"]),
+                    "otros":         f(sal["tarjeta"] + sal["transferencia"] + gastos_otros[s.id]),
+                    "gastos":        f(sum(ga.values()) + gastos_otros[s.id]),
+                    "devoluciones":  f(sum(dv.values())),
+                    "cancelaciones": f(sum(canc.values())),
+                    "detalle": {
+                        "gastos":        {m: f(ga[m]) for m in M},
+                        "devoluciones":  {m: f(dv[m]) for m in M},
+                        "cancelaciones": {m: f(canc[m]) for m in M},
+                    },
                 },
-                "flujo_sesion":        round(total_entradas - total_salidas, 2),
-                "monto_final_sistema": float(s.monto_final_sistema) if s.monto_final_sistema is not None else None,
-                "monto_final_real":    float(s.monto_final_real)    if s.monto_final_real    is not None else None,
-                "diferencia":          float(s.diferencia)          if s.diferencia          is not None else None,
+                "flujo_sesion":        f(entradas_total - salidas_total),
+                "cuadre": {
+                    "base":     f(base),
+                    "debia":    f(debia),
+                    "contado":  f(s.monto_final_real) if s.monto_final_real is not None else None,
+                },
+                "monto_final_sistema": f(s.monto_final_sistema) if s.monto_final_sistema is not None else None,
+                "monto_final_real":    f(s.monto_final_real) if s.monto_final_real is not None else None,
+                "diferencia":          f(dif) if dif is not None else None,
                 "estado":              s.estado,
             })
+            tot["entradas"] += entradas_total
+            tot["salidas"] += salidas_total
+            tot["gastos"] += sum(ga.values()) + gastos_otros[s.id]
+            tot["devoluciones"] += sum(dv.values()) + sum(canc.values())
 
-        total_entradas   = round(sum(s["entradas"]["total"] for s in sesiones), 2)
-        total_salidas    = round(sum(s["salidas"]["total"]  for s in sesiones), 2)
-        total_dif        = round(sum(s["diferencia"] or 0   for s in sesiones), 2)
-
-        return Response({
+        falt_total = sum((d for _, d in faltan), Decimal("0"))
+        sobr_total = sum((d for _, d in sobran), Decimal("0"))
+        return {
             "periodo": {"desde": str(fecha_ini), "hasta": str(fecha_fin), "tienda_id": tienda_id},
             "resumen": {
-                "total_entradas":    total_entradas,
-                "total_salidas":     total_salidas,
-                "flujo_neto":        round(total_entradas - total_salidas, 2),
-                "total_diferencias": total_dif,
-                "num_sesiones":      len(sesiones),
+                "total_entradas":    f(tot["entradas"]),
+                "total_salidas":     f(tot["salidas"]),
+                "flujo_neto":        f(tot["entradas"] - tot["salidas"]),
+                "gastos":            f(tot["gastos"]),
+                "devoluciones":      f(tot["devoluciones"]),
+                # Lo de antes: faltantes y sobrantes sumados (se tapan entre sí).
+                "total_diferencias": f(falt_total + sobr_total),
+                "faltantes": {"total": f(falt_total), "turnos": [i for i, _ in faltan]},
+                "sobrantes": {"total": f(sobr_total), "turnos": [i for i, _ in sobran]},
+                "por_medio":    {m: f(por_medio[m]) for m in M},
+                "por_concepto": {k: f(v) for k, v in por_concepto.items()},
+                "num_sesiones": len(filas),
+                "abiertas":     sum(1 for s in sesiones if s.estado == "abierta"),
+                "varias_tiendas": len(por_tienda) > 1,
             },
-            "sesiones":                   sesiones,
+            "sesiones":                   filas,
             "advertencia_cajas_abiertas": _cajas_abiertas(request, tienda_id, fecha_fin),
-        })
+        }
 
 
 # ── Top Clientes ─────────────────────────────────────────────
@@ -1956,73 +2109,85 @@ def _build_estado_resultados_sheet(ws, data):
 
 
 def _build_flujo_caja_sheet(ws, data):
-    ws.row_dimensions[1].height = 22
-    ws.row_dimensions[2].height = 16
-
-    # Título
-    ws.merge_cells("A1:L1")
-    _hdr(ws, 1, 1, "FLUJO DE CAJA", bold=True, bg=_NAVY, size=13)
-    ws.merge_cells("A2:L2")
-    periodo = f"{data['periodo']['desde']}  →  {data['periodo']['hasta']}"
-    _hdr(ws, 2, 1, periodo, bold=False, bg=_NAVY, color="CCDDEE", size=10)
-
-    # Encabezados
+    """Los mismos datos y columnas de la pantalla de Flujo de caja: lo que
+    entró por medio y por concepto, lo que salió, el cuadre del cajón y el
+    faltante o sobrante (aparte, para que uno no tape al otro)."""
     cols = [
-        "Fecha", "Tienda", "Empleado", "Saldo inicial",
-        "V. Efectivo", "V. Tarjeta", "V. Transferencia", "V. Mixto", "Abonos",
-        "Gastos", "Devoluciones", "Flujo sesión",
-        "Cierre sistema", "Cierre real", "Diferencia", "Estado",
+        ("Turno", 8), ("Fecha", 11), ("Tienda", 20), ("Cajero", 18), ("Base", 12),
+        ("Entró efectivo", 14), ("Entró tarjeta", 13), ("Entró transferencia", 15),
+        ("Ventas", 13), ("Compra de bonos", 14), ("Abonos", 12), ("Cobrado en cambios", 14),
+        ("Salió", 12), ("Flujo", 13), ("Debía haber", 13), ("Contado", 13),
+        ("Faltante / sobrante", 15), ("Sin base", 9), ("Estado", 10),
     ]
-    for i, c in enumerate(cols, 1):
-        ws.column_dimensions[get_column_letter(i)].width = 14 if i > 3 else (10 if i == 1 else 18)
+    n = len(cols)
+    ultima = get_column_letter(n)
+    ws.row_dimensions[1].height = 22
+    ws.merge_cells(f"A1:{ultima}1")
+    _hdr(ws, 1, 1, "FLUJO DE CAJA", bold=True, bg=_NAVY, size=13)
+    ws.merge_cells(f"A2:{ultima}2")
+    _hdr(ws, 2, 1, f"{data['periodo']['desde']}  →  {data['periodo']['hasta']}",
+         bold=False, bg=_NAVY, color="CCDDEE", size=10)
+    for i, (c, w) in enumerate(cols, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
         _hdr(ws, 3, i, c, bold=True, bg=_BLUE, size=10)
+
+    def suma(d):
+        return round(sum(d.values()), 2)
 
     r = 4
     for s in data["sesiones"]:
-        ent = s["entradas"]
-        sal = s["salidas"]
-        flujo = s["flujo_sesion"]
-        row_vals = [
-            s["fecha"], s["tienda_nombre"], s["empleado"] or "",
-            s["monto_inicial"],
-            ent["ventas_efectivo"], ent["ventas_tarjeta"],
-            ent["ventas_transferencia"], ent["ventas_mixto"], ent["abonos"],
-            -sal["gastos"], -sal["devoluciones"],
-            flujo,
-            s["monto_final_sistema"], s["monto_final_real"], s["diferencia"],
-            s["estado"],
+        ent, sal, det = s["entradas"], s["salidas"], s["entradas"]["detalle"]
+        porm = {m: sum(det[k][m] for k in det) for m in ("efectivo", "tarjeta", "transferencia")}
+        fecha = s["fecha"] if not s["fecha_cierre"] or s["fecha_cierre"] == s["fecha"] \
+            else f"{s['fecha']} → {s['fecha_cierre']}"
+        fila = [
+            s["sesion_id"], fecha, s["tienda_nombre"], s["empleado"] or "", s["monto_inicial"],
+            porm["efectivo"], porm["tarjeta"], porm["transferencia"],
+            suma(det["ventas"]), suma(det["bonos_vendidos"]),
+            suma(det["abonos"]) + suma(det["ingresos"]), suma(det["cambios"]),
+            -sal["total"], s["flujo_sesion"],
+            s["cuadre"]["debia"], s["cuadre"]["contado"], s["diferencia"],
+            "Sí" if s["sin_base"] else "", "Abierta" if s["estado"] == "abierta" else "Cerrada",
         ]
-        for c_idx, val in enumerate(row_vals, 1):
+        for c_idx, val in enumerate(fila, 1):
             cell = ws.cell(row=r, column=c_idx, value=_xlsx_safe(val) if isinstance(val, str) else val)
-            if c_idx >= 4 and isinstance(val, (int, float)) and val is not None:
+            if 5 <= c_idx <= 17 and isinstance(val, (int, float)):
                 cell.number_format = _FMT_CUR
                 cell.alignment = Alignment(horizontal="right")
-                if c_idx == 12:  # flujo sesión
-                    cell.font = Font(color=_GREEN if flujo >= 0 else _RED, bold=True)
-                if c_idx == 15 and val is not None:  # diferencia
-                    cell.font = Font(color=_RED if val < 0 else "000000")
+                if c_idx == 14:
+                    cell.font = Font(color=_GREEN if val >= 0 else _RED, bold=True)
+                if c_idx == 17 and abs(val) >= 1:
+                    # Faltante en rojo, sobrante en ámbar: los dos son descuadres.
+                    cell.font = Font(color=_RED if val < 0 else "B45309", bold=True)
         r += 1
 
-    # Fila de totales
     res = data["resumen"]
-    ws.merge_cells(f"A{r}:C{r}")
+    ws.merge_cells(f"A{r}:D{r}")
     _hdr(ws, r, 1, "TOTALES", bold=True, bg=_GRAY)
-    total_gastos_col  = round(sum(s["salidas"]["gastos"]       for s in data["sesiones"]), 2)
-    total_devol_col   = round(sum(s["salidas"]["devoluciones"] for s in data["sesiones"]), 2)
-    totales = [
-        None, None, None, None,
-        None, None, None, None, None,
-        -total_gastos_col, -total_devol_col,
-        res["flujo_neto"],
-        None, None, res["total_diferencias"], None,
-    ]
-    for c_idx, val in enumerate(totales, 1):
-        if val is not None:
-            cell = ws.cell(row=r, column=c_idx, value=val)
-            cell.number_format = _FMT_CUR
-            cell.font = Font(bold=True, color=_GREEN if val >= 0 else _RED)
-            cell.fill = PatternFill("solid", fgColor=_GRAY)
-            cell.alignment = Alignment(horizontal="right")
+    pm = res["por_medio"]
+    pc = res["por_concepto"]
+    tot = {6: pm["efectivo"], 7: pm["tarjeta"], 8: pm["transferencia"],
+           9: pc.get("ventas", 0), 10: pc.get("bonos_vendidos", 0),
+           11: pc.get("abonos", 0) + pc.get("ingresos", 0), 12: pc.get("cambios", 0),
+           13: -res["total_salidas"], 14: res["flujo_neto"]}
+    for c_idx, val in tot.items():
+        cell = ws.cell(row=r, column=c_idx, value=val)
+        cell.number_format = _FMT_CUR
+        cell.font = Font(bold=True, color=_GREEN if val >= 0 else _RED)
+        cell.fill = PatternFill("solid", fgColor=_GRAY)
+        cell.alignment = Alignment(horizontal="right")
+    r += 2
+    for etiqueta, val, color in (
+        ("Faltantes en cierres", res["faltantes"]["total"], _RED),
+        ("Sobrantes en cierres", res["sobrantes"]["total"], "B45309"),
+        ("Pagado con bonos (no es plata nueva)", pc.get("bonos_redimidos", 0), "555555"),
+    ):
+        ws.merge_cells(f"A{r}:D{r}")
+        _hdr(ws, r, 1, etiqueta, bold=True)
+        cell = ws.cell(row=r, column=5, value=val)
+        cell.number_format = _FMT_CUR
+        cell.font = Font(bold=True, color=color)
+        r += 1
 
 
 # ── Rentabilidad por Producto ─────────────────────────────────
@@ -2100,9 +2265,22 @@ class RentabilidadProductosView(APIView):
                 "tiene_costo":       costo_total > 0,
             })
 
+        # Productos activos sin precio de compra: su ganancia sale igual a lo
+        # vendido. Se avisa para que los corrijan en Inventario.
+        from productos.models import Producto
+        cat = scope_qs(request, Producto.objects.filter(activo=True), campo_empresa="empresa")
+        if tienda_id:
+            cat = cat.filter(inventarios__tienda_id=tienda_id).distinct()
+        sin_costo = cat.filter(precio_compra__lte=0)
+
         return Response({
             "periodo":   {"desde": str(fecha_ini), "hasta": str(fecha_fin), "tienda_id": tienda_id},
             "productos": productos,
+            "sin_costo": {
+                "cantidad":        sin_costo.count(),
+                "total_productos": cat.count(),
+                "nombres":         list(sin_costo.order_by("nombre").values_list("nombre", flat=True)[:100]),
+            },
         })
 
 
@@ -2186,6 +2364,9 @@ class ExportarContabilidadView(APIView):
         ventas_qs, dev_qs, gastos_qs, mov_qs = scope_qs(
             request, ventas_qs, dev_qs, gastos_qs, mov_qs, tienda_id=tienda_id,
         )
+        # Compra de bonos aparte: no es venta (ver ventas.metodos.separar_bonos).
+        ventas_todas = ventas_qs
+        ventas_qs, bonos_qs = separar_bonos(ventas_todas)
         detalles_qs = scope_qs(request, detalles_qs, campo_empresa="venta__tienda__empresa")
         if tienda_id:
             detalles_qs = detalles_qs.filter(venta__tienda_id=tienda_id)
@@ -2260,89 +2441,17 @@ class ExportarContabilidadView(APIView):
 
     # ── Lógica reutilizada de FlujoCajaView ──────────────────
     def _get_flujo_caja(self, request, fecha_ini, fecha_fin, tienda_id):
-        sesiones_qs = SesionCaja.objects.filter(
-            fecha_apertura__date__gte=fecha_ini,
-            fecha_apertura__date__lte=fecha_fin,
-        ).select_related("tienda", "empleado").order_by("fecha_apertura")
-        sesiones_qs = scope_qs(
-            request, sesiones_qs, campo_empresa="tienda__empresa", tienda_id=tienda_id,
-        )
-        sesion_ids = list(sesiones_qs.values_list("id", flat=True))
-
-        _medios = ventas_por_metodo(
-            Venta.objects.filter(sesion_caja_id__in=sesion_ids, estado="completada"),
-            por="sesion_caja_id")
-        ventas_map = {sid: {m: float(v["total"]) for m, v in g.items()} for sid, g in _medios.items()}
-
-        gastos_map = {
-            g["sesion_caja_id"]: float(g["total"] or 0)
-            for g in Gasto.objects.filter(sesion_caja_id__in=sesion_ids)
-            .values("sesion_caja_id").annotate(total=Sum("monto"))
-        }
-        abonos_map = {
-            a["sesion_id"]: float(a["total"] or 0)
-            for a in MovimientoCaja.objects.filter(sesion_id__in=sesion_ids, tipo="abono_separado")
-            .values("sesion_id").annotate(total=Sum("monto"))
-        }
-        cambios_cobrar_map = {
-            d["venta__sesion_caja_id"]: float(d["total"] or 0)
-            for d in Devolucion.objects.filter(
-                venta__sesion_caja_id__in=sesion_ids,
-                estado="procesada", tipo="cambio", tipo_diferencia="cobrar",
-            ).values("venta__sesion_caja_id").annotate(total=Sum("diferencia"))
-        }
-        dev_map = {
-            d["venta__sesion_caja_id"]: float(d["total"] or 0)
-            for d in _plata_devuelta_por_sesion(sesion_ids)
-        }
-
-        sesiones = []
-        for s in sesiones_qs:
-            vm  = ventas_map.get(s.id, {})
-            vef = vm.get("efectivo", 0); vtar = vm.get("tarjeta", 0)
-            vtr = vm.get("transferencia", 0); vmx = 0.0   # mixtas ya repartidas
-            ab  = abonos_map.get(s.id, 0)
-            cc  = cambios_cobrar_map.get(s.id, 0)
-            gas = gastos_map.get(s.id, 0)
-            dev = dev_map.get(s.id, 0)
-            ent = round(vef + vtar + vtr + vmx + ab + cc, 2)
-            sal = round(gas + dev, 2)
-            sesiones.append({
-                "sesion_id": s.id, "fecha": s.fecha_apertura.date().isoformat(),
-                "tienda_id": s.tienda_id, "tienda_nombre": s.tienda.nombre,
-                "empleado": f"{s.empleado.nombre} {s.empleado.apellido}" if s.empleado else None,
-                "monto_inicial": float(s.monto_inicial),
-                "entradas": {
-                    "ventas_efectivo": vef, "ventas_tarjeta": vtar,
-                    "ventas_transferencia": vtr, "ventas_mixto": vmx,
-                    "abonos": ab, "cambios_cobrar": cc, "total": ent,
-                },
-                "salidas": {"gastos": gas, "devoluciones": dev, "total": sal},
-                "flujo_sesion": round(ent - sal, 2),
-                "monto_final_sistema": float(s.monto_final_sistema) if s.monto_final_sistema is not None else None,
-                "monto_final_real":    float(s.monto_final_real)    if s.monto_final_real    is not None else None,
-                "diferencia":          float(s.diferencia)          if s.diferencia          is not None else None,
-                "estado": s.estado,
-            })
-
-        total_e = round(sum(s["entradas"]["total"] for s in sesiones), 2)
-        total_s = round(sum(s["salidas"]["total"]  for s in sesiones), 2)
-        total_d = round(sum(s["diferencia"] or 0   for s in sesiones), 2)
-        return {
-            "periodo": {"desde": str(fecha_ini), "hasta": str(fecha_fin), "tienda_id": tienda_id},
-            "resumen": {
-                "total_entradas": total_e, "total_salidas": total_s,
-                "flujo_neto": round(total_e - total_s, 2),
-                "total_diferencias": total_d, "num_sesiones": len(sesiones),
-            },
-            "sesiones": sesiones,
-        }
+        # Los mismos datos de la pantalla: antes era una copia aparte que
+        # contaba los cambios en otro turno y dejaba por fuera los abonos de
+        # créditos.
+        return FlujoCajaView().construir(request, fecha_ini, fecha_fin, tienda_id)
 
 
 # ── Panel del Dashboard (celular): día, mes o año en una consulta ──
 class PanelContabilidadView(APIView):
     """
-    GET reportes/panel/?tipo=dia|mes|anio&fecha=YYYY-MM-DD&tienda_id=
+    GET reportes/panel/?tipo=dia|semana|mes|anio&fecha=YYYY-MM-DD&tienda_id=
+    GET reportes/panel/?tipo=rango&fecha=YYYY-MM-DD&hasta=YYYY-MM-DD&tienda_id=
     [fecha] es cualquier día dentro del período (por defecto hoy).
     Ver contabilidad/panel.py.
     """
@@ -2353,14 +2462,22 @@ class PanelContabilidadView(APIView):
         from .panel import construir_panel
 
         tipo = request.query_params.get("tipo", "dia")
-        if tipo not in ("dia", "mes", "anio"):
-            return Response({"error": "tipo debe ser dia, mes o anio."}, status=400)
+        if tipo not in ("dia", "semana", "mes", "anio", "rango"):
+            return Response({"error": "tipo debe ser dia, semana, mes, anio o rango."}, status=400)
         hoy = timezone.localdate()
         try:
             fecha = _date.fromisoformat(request.query_params.get("fecha") or str(hoy))
         except ValueError:
             return Response({"error": "fecha inválida (YYYY-MM-DD)."}, status=400)
+        hasta = None
+        if tipo == "rango":
+            try:
+                hasta = _date.fromisoformat(request.query_params.get("hasta") or str(fecha))
+            except ValueError:
+                return Response({"error": "hasta inválida (YYYY-MM-DD)."}, status=400)
+            if abs((hasta - fecha).days) > MAX_DIAS_RANGO:
+                return Response({"error": f"El rango no puede pasar de {MAX_DIAS_RANGO} días."}, status=400)
         tienda_id = request.query_params.get("tienda_id") or None
-        data = construir_panel(request, tipo, fecha, tienda_id, hoy)
+        data = construir_panel(request, tipo, fecha, tienda_id, hoy, hasta)
         data["advertencia_cajas_abiertas"] = _cajas_abiertas(request, tienda_id, data["hasta"])
         return Response(data)

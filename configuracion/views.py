@@ -250,15 +250,16 @@ class AppVersionView(APIView):
     permission_classes = [AllowAny]
 
     # Actualiza estos valores al publicar una nueva versión
-    LATEST_VERSION = "1.6.2"
-    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.2/POS_Multitienda_Setup.exe"
-    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.2/app-release.apk"
+    LATEST_VERSION = "1.6.3"
+    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.3/POS_Multitienda_Setup.exe"
+    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.3/app-release.apk"
     # Qué trae (se muestra en la ventana de actualizar). Cortas, para el cajero.
     NOTAS = [
-        "Contabilidad nueva en el celular: día, mes y año con la ganancia real.",
-        "Cierre de caja más claro: se ve lo contado y el sobrante o faltante.",
-        "Aviso de versión nueva sin interrumpir la venta.",
-        "Arreglos en los reportes: bonos, cambios y cambio de tienda.",
+        "Caja: se ve de dónde sale el efectivo esperado (base, ventas en efectivo, abonos, gastos).",
+        "Flujo de caja nuevo: faltantes y sobrantes aparte, y cuadra con la caja turno por turno.",
+        "Documentos en el celular: buscador, compartir con un toque y vista previa con zoom.",
+        "Recibos, órdenes de compra, cotizaciones y reportes con diseño nuevo.",
+        "Lector de códigos más exacto, con cámara en el celular.",
     ]
     # True solo para arreglos que no pueden esperar: la app pide actualizar
     # al terminar la venta o el cierre en curso, y no deja seguir sin hacerlo.

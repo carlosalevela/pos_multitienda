@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import F, Q, Sum
+from django.db.models import Case, Count, F, IntegerField, Q, Sum, Value, When
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import generics, status
@@ -316,26 +316,33 @@ class BuscarProductoPOSView(APIView):
     def get(self, request):
         q         = request.query_params.get("q", "").strip()
         tienda_id = request.query_params.get("tienda_id")
+        # ?codigo=1 → lo que se escaneó: SOLO el código exacto. Antes se
+        # buscaba también por nombre y por precio, sin orden, y el POS
+        # agregaba el primero: escanear podía meter otro producto.
+        exacto    = request.query_params.get("codigo") in ("1", "true")
 
         if not q:
             return Response(
                 {"error": "Ingresa un término de búsqueda."}, status=400)
 
-        filtro_q = Q(codigo_barras=q) | Q(nombre__icontains=q)
-        try:
-            precio = float(q.replace(",", "").replace(".", ""))
-            filtro_q |= Q(precio_venta=precio)
-        except ValueError:
-            pass
-
-        if es_superadmin(request):
-            productos = Producto.objects.select_related("empresa").filter(
-                filtro_q, activo=True,
-            )[:10]
+        if exacto:
+            filtro_q = Q(codigo_barras__iexact=q)
         else:
-            productos = Producto.objects.select_related("empresa").filter(
-                filtro_q, activo=True, empresa=get_empresa(request),
-            )[:10]
+            filtro_q = Q(codigo_barras__iexact=q) | Q(nombre__icontains=q)
+            try:
+                precio = float(q.replace(",", "").replace(".", ""))
+                filtro_q |= Q(precio_venta=precio)
+            except ValueError:
+                pass
+
+        base = Producto.objects.select_related("empresa", "categoria").filter(filtro_q, activo=True)
+        if not es_superadmin(request):
+            base = base.filter(empresa=get_empresa(request))
+        # El código exacto siempre primero; luego por nombre.
+        productos = base.annotate(
+            _exacto=Case(When(codigo_barras__iexact=q, then=Value(0)), default=Value(1),
+                         output_field=IntegerField()),
+        ).order_by("_exacto", "nombre")[:10 if not exacto else 30]
 
         data = []
         for p in productos:
@@ -1730,3 +1737,42 @@ class TransferenciaInventarioView(APIView):
             "stock_origen":     float(inv_origen.stock_actual),
             "stock_destino":    float(inv_destino.stock_actual),
         }, status=201)
+
+
+
+class CodigosRepetidosView(APIView):
+    """GET productos/codigos-repetidos/ → códigos que tienen 2 o más
+    productos activos de la empresa. Al escanearlos hay que escoger a mano
+    cuál es; aquí se ven para corregirlos."""
+    permission_classes = [EsAdminOSupervisor]
+
+    def get(self, request):
+        qs = Producto.objects.filter(activo=True).exclude(codigo_barras__isnull=True).exclude(codigo_barras="")
+        if not es_superadmin(request):
+            qs = qs.filter(empresa=get_empresa(request))
+        repetidos = (qs.values("empresa_id", "codigo_barras").annotate(n=Count("id"))
+                     .filter(n__gt=1).order_by("-n", "codigo_barras"))
+        grupos = []
+        for r in repetidos:
+            ps = (qs.filter(empresa_id=r["empresa_id"], codigo_barras=r["codigo_barras"])
+                  .select_related("categoria").order_by("id"))
+            grupos.append({
+                "codigo": r["codigo_barras"],
+                "productos": [{
+                    "id": p.id, "nombre": p.nombre, "precio_venta": float(p.precio_venta),
+                    "categoria": p.categoria.nombre if p.categoria else "",
+                } for p in ps],
+            })
+        return Response({
+            "grupos": grupos,
+            "codigos": len(grupos),
+            "productos": sum(len(g["productos"]) for g in grupos),
+        })
+
+
+class CodigoNuevoView(APIView):
+    """GET productos/codigo-nuevo/ → un código interno que nadie tiene."""
+    permission_classes = [EsAdminOSupervisor]
+
+    def get(self, request):
+        return Response({"codigo": generar_codigo_barras_interno()})

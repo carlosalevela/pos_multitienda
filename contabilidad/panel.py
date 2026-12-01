@@ -26,7 +26,7 @@ from clientes.models import AbonoSeparado, Separado
 from core.permissions import es_superadmin, get_empresa, scope_qs
 from devoluciones.models import Devolucion, IMPACTO_VENTAS, REEMBOLSADO
 from productos.models import MovimientoInventario
-from ventas.metodos import ventas_por_metodo
+from ventas.metodos import resumen_bonos_vendidos, separar_bonos, ventas_por_metodo
 from ventas.models import DetalleVenta, Venta
 
 from .models import Gasto
@@ -49,12 +49,33 @@ def _suma(qs, campo):
 
 # ── Período ───────────────────────────────────────────────────
 
-def rango_periodo(tipo: str, fecha: date, hoy: date):
+def _corta(d: date) -> str:
+    return f"{d.day} {MESES[d.month][:3]}"
+
+
+def rango_periodo(tipo: str, fecha: date, hoy: date, hasta_rango: date | None = None):
     """(desde, hasta, etiqueta, desde_ant, hasta_ant, etiqueta_ant).
 
     El período anterior se compara "a la misma altura": si el mes va en el
     día 20, se compara con el 1–20 del mes pasado, no con el mes completo.
+    Semana: de lunes a domingo (hasta hoy si es la actual), contra los mismos
+    días de la semana pasada. Rango: [fecha, hasta_rango] contra el mismo
+    número de días justo antes.
     """
+    if tipo == "semana":
+        desde = fecha - timedelta(days=fecha.weekday())
+        hasta = max(min(desde + timedelta(days=6), hoy), desde)
+        ini_ant, fin_ant = desde - timedelta(days=7), hasta - timedelta(days=7)
+        completa = hasta == desde + timedelta(days=6)
+        return (desde, hasta, f"{_corta(desde)} – {_corta(desde + timedelta(days=6))}",
+                ini_ant, fin_ant, "la semana pasada" + ("" if completa else " (mismos días)"))
+    if tipo == "rango":
+        desde, hasta = sorted([fecha, hasta_rango or fecha])
+        n = (hasta - desde).days + 1
+        fin_ant = desde - timedelta(days=1)
+        ini_ant = fin_ant - timedelta(days=n - 1)
+        return (desde, hasta, f"{_corta(desde)} – {_corta(hasta)} {hasta.year}",
+                ini_ant, fin_ant, f"los {n} días anteriores" if n > 1 else "el día anterior")
     if tipo == "dia":
         ant = fecha - timedelta(days=7)
         return (fecha, fecha, f"{DIAS[fecha.weekday()]} {fecha.day} de {MESES[fecha.month]}",
@@ -95,6 +116,10 @@ class _Base:
             MovimientoInventario.objects.filter(**r),
             tienda_id=tienda_id,
         )
+        # "ventas" = solo productos; la compra de bonos va aparte y solo
+        # cuenta como plata que entró (ventas.metodos.separar_bonos).
+        self.ventas_todas = self.ventas
+        self.ventas, self.bonos_vendidos = separar_bonos(self.ventas_todas)
         self.detalles = DetalleVenta.objects.filter(venta__in=self.ventas)
         caja = MovimientoCaja.objects.filter(
             tipo__in=["abono_separado", "abono_credito"], **r)
@@ -138,8 +163,9 @@ def _pct(actual, antes):
 
 # ── Panel ─────────────────────────────────────────────────────
 
-def construir_panel(request, tipo: str, fecha: date, tienda_id, hoy: date) -> dict:
-    desde, hasta, etiqueta, d_ant, h_ant, etiqueta_ant = rango_periodo(tipo, fecha, hoy)
+def construir_panel(request, tipo: str, fecha: date, tienda_id, hoy: date,
+                    hasta_rango: date | None = None) -> dict:
+    desde, hasta, etiqueta, d_ant, h_ant, etiqueta_ant = rango_periodo(tipo, fecha, hoy, hasta_rango)
     b = _Base(request, tienda_id, desde, hasta)
     res = _resultado(b)
     num_ventas = b.ventas.count()
@@ -149,19 +175,22 @@ def construir_panel(request, tipo: str, fecha: date, tienda_id, hoy: date) -> di
     vendido_ant = _suma(ant.ventas, "total")
 
     # ── Plata que entró, por medio ──
-    medios = ventas_por_metodo(b.ventas).get(None, {})
+    medios = ventas_por_metodo(b.ventas_todas).get(None, {})
     abonos_m = {r["metodo_pago"]: r["t"] for r in b.abonos.values("metodo_pago").annotate(t=Sum("monto"))}
     cambios_m = {r["metodo_pago_diferencia"]: r["t"] for r in
                  b.dev.filter(tipo="cambio", tipo_diferencia="cobrar")
                  .values("metodo_pago_diferencia").annotate(t=Sum("diferencia"))}
+    bonos_m = {m: x["total"] for m, x in ventas_por_metodo(b.bonos_vendidos).get(None, {}).items()}
     plata = []
     for m in ("efectivo", "tarjeta", "transferencia"):
-        v = medios.get(m, {}).get("total", CERO)
+        todo = medios.get(m, {}).get("total", CERO)
+        bv = bonos_m.get(m) or CERO          # compra de bonos por este medio
+        v = todo - bv                        # ventas de productos
         a = abonos_m.get(m) or CERO
         c = cambios_m.get(m) or CERO
-        if v or a or c:
-            plata.append({"medio": m, "ventas": _f(v), "abonos": _f(a), "cambios": _f(c),
-                          "total": _f(v + a + c)})
+        if todo or a or c:
+            plata.append({"medio": m, "ventas": _f(v), "bonos": _f(bv), "abonos": _f(a),
+                          "cambios": _f(c), "total": _f(todo + a + c)})
     bonos = medios.get("bono", {}).get("total", CERO)
     credito = medios.get("credito", {}).get("total", CERO)
 
@@ -201,6 +230,18 @@ def construir_panel(request, tipo: str, fecha: date, tienda_id, hoy: date) -> di
         evol = [{"clave": r["d"].day, "total": _f(r["t"]), "cantidad": r["n"]}
                 for r in b.ventas.annotate(d=TruncDate("created_at", tzinfo=TZ))
                 .values("d").annotate(t=Sum("total"), n=Count("id")).order_by("d")]
+    elif tipo in ("semana", "rango"):
+        # Todos los días del período, también los que no vendieron.
+        from .views import TZ
+        por = {r["d"]: r for r in b.ventas.annotate(d=TruncDate("created_at", tzinfo=TZ))
+               .values("d").annotate(t=Sum("total"), n=Count("id"))}
+        evol = []
+        d = desde
+        while d <= hasta and len(evol) < 92:
+            r = por.get(d)
+            evol.append({"clave": d.day, "fecha": str(d), "nombre": DIAS[d.weekday()],
+                         "total": _f(r["t"]) if r else 0.0, "cantidad": r["n"] if r else 0})
+            d += timedelta(days=1)
     else:
         evol = _meses(b)
 
@@ -271,7 +312,8 @@ def construir_panel(request, tipo: str, fecha: date, tienda_id, hoy: date) -> di
         "por_cada_100": round(float(res["ganancia"]) / float(vendido) * 100) if vendido else 0,
         "plata": plata,
         "plata_nueva": round(sum(p["total"] for p in plata), 2),
-        "bonos": _f(bonos), "credito": _f(credito),
+        "bonos": _f(bonos), "bonos_redimidos": _f(bonos), "credito": _f(credito),
+        "bonos_vendidos": resumen_bonos_vendidos(b.bonos_vendidos),
         "cuadre_efectivo": {
             "entro": ef["total"], "gastos": _f(gastos_ef), "devuelto": _f(reembolso_ef + devolver_ef),
             "esperado": round(ef["total"] - _f(gastos_ef) - _f(reembolso_ef + devolver_ef), 2),

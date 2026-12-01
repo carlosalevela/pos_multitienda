@@ -2,7 +2,7 @@ from django.urls import path
 from .views import (
     CategoriaListCreateView, CategoriaDetailView,
     ProductoListCreateView, ProductoDetailView,
-    BuscarProductoPOSView, InventarioListView,
+    BuscarProductoPOSView, CodigosRepetidosView, CodigoNuevoView, InventarioListView,
     AjustarInventarioView, MovimientosProductoView,
     TopProductosView, ReactivarProductoView, ImportarProductosView,
     DashboardInventarioView, MovimientosRecientesView,
@@ -19,6 +19,8 @@ urlpatterns = [
     path("",                     ProductoListCreateView.as_view(),  name="productos"),
     path("importar/",            ImportarProductosView.as_view(),   name="importar_productos"),
     path("buscar/",              BuscarProductoPOSView.as_view(),   name="buscar_producto"),
+    path("codigos-repetidos/",   CodigosRepetidosView.as_view(),    name="codigos_repetidos"),
+    path("codigo-nuevo/",        CodigoNuevoView.as_view(),         name="codigo_nuevo"),
     path("<int:pk>/",            ProductoDetailView.as_view(),      name="producto_detail"),
     path("<int:pk>/reactivar/",  ReactivarProductoView.as_view(),   name="reactivar-producto"),
 

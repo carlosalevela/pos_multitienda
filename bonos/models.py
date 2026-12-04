@@ -42,6 +42,12 @@ class Bono(models.Model):
     monto_recibido    = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     fecha_vencimiento = models.DateField()
     created_at        = models.DateTimeField(auto_now_add=True)
+    # Quién lo canceló, cuándo y por qué (antes no quedaba rastro).
+    cancelado_por      = models.ForeignKey(
+        'usuarios.Empleado', on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='bonos_cancelados')
+    cancelado_at       = models.DateTimeField(null=True, blank=True)
+    motivo_cancelacion = models.CharField(max_length=200, blank=True, default='')
 
     class Meta:
         db_table = 'bonos'

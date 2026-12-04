@@ -4,7 +4,8 @@ from .views import (
     CancelarDevolucionView,
     DevolucionListView,
     DevolucionDetailView,
-    CambioProductoView
+    CambioProductoView,
+    AutorizadoresView,
 )
 
 urlpatterns = [
@@ -15,6 +16,9 @@ urlpatterns = [
     path("lista/",             DevolucionListView.as_view(),    name="lista_devoluciones"),
 
     path("cambio/", CambioProductoView.as_view(), name="cambio_producto"),
+
+    # GET   /api/devoluciones/autorizadores/?tienda_id=
+    path("autorizadores/", AutorizadoresView.as_view(), name="devolucion_autorizadores"),
 
     # GET   /api/devoluciones/<id>/
     path("<int:pk>/",          DevolucionDetailView.as_view(),  name="devolucion_detail"),

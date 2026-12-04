@@ -37,6 +37,9 @@ def _get_tienda(request, tienda_id):
         return None, Response({"error": "Tienda no encontrada."}, status=404)
 
 
+DEVOLUCIONES_CAMPOS = ("politica_plata", "favor_en_bono", "favor_en_plata", "dias_saldo_favor")
+
+
 def _puede_editar(request):
     return request.user.rol in ("superadmin", "admin", "supervisor")
 
@@ -65,6 +68,12 @@ class ConfigTiendaView(APIView):
         tienda, err = _get_tienda(request, tienda_id)
         if err:
             return err
+        # Las reglas de devoluciones las pone el admin: si las cambiara el
+        # supervisor, él mismo podría quitarse la autorización.
+        if request.user.rol == "supervisor" and any(
+                k in request.data for k in DEVOLUCIONES_CAMPOS):
+            return Response({"error": "Solo el admin puede cambiar las reglas de devoluciones."},
+                            status=403)
         config, _ = ConfigTienda.objects.get_or_create(
             tienda=tienda,
             defaults={"metodos_pago": METODOS_PAGO_DEFAULT},
@@ -250,16 +259,16 @@ class AppVersionView(APIView):
     permission_classes = [AllowAny]
 
     # Actualiza estos valores al publicar una nueva versión
-    LATEST_VERSION = "1.6.3"
-    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.3/POS_Multitienda_Setup.exe"
-    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.3/app-release.apk"
+    LATEST_VERSION = "1.6.4"
+    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.4/POS_Multitienda_Setup.exe"
+    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.4/app-release.apk"
     # Qué trae (se muestra en la ventana de actualizar). Cortas, para el cajero.
     NOTAS = [
-        "Caja: se ve de dónde sale el efectivo esperado (base, ventas en efectivo, abonos, gastos).",
-        "Flujo de caja nuevo: faltantes y sobrantes aparte, y cuadra con la caja turno por turno.",
-        "Documentos en el celular: buscador, compartir con un toque y vista previa con zoom.",
-        "Recibos, órdenes de compra, cotizaciones y reportes con diseño nuevo.",
-        "Lector de códigos más exacto, con cámara en el celular.",
+        "Contabilidad: pestaña Cuentas, con cuánto debería haber en cada cuenta.",
+        "Inventario: cuadre contra ventas y entradas que no quedaban registradas.",
+        "Devoluciones: cada tienda pone sus reglas (plata, saldo a favor o cambio).",
+        "Bonos: pantalla nueva para el admin en el celular y errores corregidos.",
+        "Aviso de versión nueva con mejor diseño; tocar la versión busca actualizaciones.",
     ]
     # True solo para arreglos que no pueden esperar: la app pide actualizar
     # al terminar la venta o el cierre en curso, y no deja seguir sin hacerlo.

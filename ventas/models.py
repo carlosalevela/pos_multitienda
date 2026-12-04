@@ -1,4 +1,5 @@
 from django.db import models, transaction
+from django.utils import timezone
 from django.conf import settings
 
 
@@ -158,6 +159,16 @@ class PagoVenta(models.Model):
     )
     metodo = models.CharField(max_length=20, choices=METODOS)
     monto  = models.DecimalField(max_digits=12, decimal_places=2)
+    # Solo en los abonos a crédito por transferencia o tarjeta: a qué cuenta
+    # entró. Los pagos de la venta misma usan venta.cuenta_destino.
+    cuenta_bancaria = models.ForeignKey(
+        "configuracion.CuentaBancaria", on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="abonos_credito")
+    empleado   = models.ForeignKey(
+        "usuarios.Empleado", on_delete=models.SET_NULL,
+        null=True, blank=True, related_name="+")
+    # Null en los pagos anteriores a este campo (no se sabe cuándo fueron).
+    created_at = models.DateTimeField(null=True, blank=True, default=timezone.now)
 
     class Meta:
         indexes = [

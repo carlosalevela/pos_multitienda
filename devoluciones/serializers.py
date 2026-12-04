@@ -63,6 +63,9 @@ class DevolucionSerializer(serializers.ModelSerializer):
     precio_reemplazo = serializers.SerializerMethodField()
     subtotal_reemplazo = serializers.SerializerMethodField()
     cuenta_destino_nombre = serializers.CharField(source="cuenta_destino.nombre", read_only=True)
+    autorizado_por_nombre = serializers.SerializerMethodField()
+    bono_favor_codigo = serializers.CharField(source="bono_favor.codigo", read_only=True, default=None)
+    bono_favor_vence = serializers.DateField(source="bono_favor.fecha_vencimiento", read_only=True, default=None)
 
     class Meta:
         model = Devolucion
@@ -86,6 +89,8 @@ class DevolucionSerializer(serializers.ModelSerializer):
             "monto_recibido",
             "cambio_entregado",
             "abonado_credito",
+            "a_bono", "bono_favor", "bono_favor_codigo", "bono_favor_vence",
+            "autorizado_por", "autorizado_por_nombre", "motivo_plata",
             "estado", "observaciones", "motivo_cambio",
             "created_at", "detalles", "reemplazos",
         ]
@@ -97,6 +102,7 @@ class DevolucionSerializer(serializers.ModelSerializer):
             "tipo_diferencia", "metodo_pago_diferencia",
             "monto_recibido", "cambio_entregado",
             "cuenta_destino_nombre", "abonado_credito",
+            "a_bono", "bono_favor", "autorizado_por", "motivo_plata",
         ]
 
     def get_empleado_nombre(self, obj):
@@ -104,6 +110,12 @@ class DevolucionSerializer(serializers.ModelSerializer):
             return None
         partes = filter(None, [obj.empleado.nombre, obj.empleado.apellido])
         return " ".join(partes) or None
+
+    def get_autorizado_por_nombre(self, obj):
+        e = obj.autorizado_por
+        if not e:
+            return None
+        return " ".join(filter(None, [e.nombre, e.apellido])) or None
 
     def get_cliente_nombre(self, obj):
         cliente = getattr(obj.venta, 'cliente', None)

@@ -701,7 +701,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
                 created_at__gte=obj.fecha_apertura,
                 created_at__lte=cierre,
             )
-            .select_related("venta", "cuenta_destino", "producto_reemplazo")
+            .select_related("venta", "cuenta_destino", "producto_reemplazo", "bono_favor", "autorizado_por")
             .prefetch_related("detalles__producto", "reemplazos__producto")
             .order_by("created_at")
         )
@@ -729,6 +729,11 @@ class SesionCajaSerializer(serializers.ModelSerializer):
                 "producto_reemplazo":  d.producto_reemplazo.nombre if d.producto_reemplazo else None,
                 "reemplazos":          reemplazos_lista,
                 "productos_devueltos": productos,
+                "a_bono":              float(d.a_bono or 0),
+                "bono_codigo":         d.bono_favor.codigo if d.bono_favor_id else None,
+                "autorizado_por":      (f"{d.autorizado_por.nombre} {d.autorizado_por.apellido}".strip()
+                                        if d.autorizado_por_id else None),
+                "motivo_plata":        d.motivo_plata or "",
             })
         return result
 

@@ -15,9 +15,15 @@ class ConfigTiendaSerializer(serializers.ModelSerializer):
             "habilitar_mayoreo", "umbral_mayoreo",
             "abono_minimo_pct", "dias_max_liquidar",
             "politica_cancelacion", "dias_alerta_separados",
+            "politica_plata", "favor_en_bono", "favor_en_plata", "dias_saldo_favor",
             "updated_at",
         ]
         read_only_fields = ["id", "tienda", "updated_at"]
+
+    def validate_dias_saldo_favor(self, value):
+        if value < 1 or value > 3650:
+            raise serializers.ValidationError("Los días deben estar entre 1 y 3650.")
+        return value
 
     def validate_metodos_pago(self, value):
         if not isinstance(value, list) or not value:

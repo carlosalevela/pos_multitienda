@@ -8,6 +8,8 @@ class Devolucion(models.Model):
         ("transferencia", "Transferencia"),
         ("tarjeta", "Tarjeta"),
         ("nota_credito", "Nota Crédito"),
+        # No salió plata: todo quedó en un bono de saldo a favor.
+        ("saldo_favor", "Saldo a favor"),
     ]
 
     ESTADOS = [
@@ -30,6 +32,8 @@ class Devolucion(models.Model):
         ("exacto", "Exacto"),
         ("cobrar", "Cobrar"),
         ("devolver", "Devolver"),
+        # Lo que se le debía quedó en un bono: no salió plata.
+        ("saldo_favor", "Saldo a favor"),
     ]
 
     venta = models.ForeignKey(
@@ -122,6 +126,20 @@ class Devolucion(models.Model):
         blank=True,
     )
 
+    # ── Saldo a favor y autorización ─────────────────
+    # Parte de lo que se le debía al cliente que quedó en un bono (no salió
+    # plata). En una devolución: total_devuelto − abonado_credito − a_bono es
+    # lo que salió en plata. En un cambio: lo que sobró y quedó en el bono.
+    a_bono = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    bono_favor = models.ForeignKey(
+        "bonos.Bono", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="devoluciones_origen")
+    # Quién autorizó que saliera plata y por qué (tiendas que lo piden).
+    autorizado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="devoluciones_autorizadas")
+    motivo_plata = models.CharField(max_length=200, blank=True, default="")
+
     class Meta:
         indexes = [
             models.Index(fields=["tienda", "-created_at"]),
@@ -181,9 +199,10 @@ class DetalleReemplazo(models.Model):
         return f"{self.devolucion} - reemplazo {self.producto.nombre}"
 
 # Lo que de verdad salió en plata en una devolución (sin lo que abonó a la
-# deuda de una venta a crédito). Para sumar por método de pago.
+# deuda de una venta a crédito ni lo que quedó como saldo a favor en un bono).
+# Para sumar por método de pago.
 from django.db.models import DecimalField as _DecimalField, ExpressionWrapper as _EW, F as _F  # noqa: E402
-REEMBOLSADO = _EW(_F("total_devuelto") - _F("abonado_credito"),
+REEMBOLSADO = _EW(_F("total_devuelto") - _F("abonado_credito") - _F("a_bono"),
                   output_field=_DecimalField(max_digits=12, decimal_places=2))
 
 # Cuánto le quita una devolución o un cambio a lo vendido, para los reportes:

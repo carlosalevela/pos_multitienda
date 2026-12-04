@@ -9,6 +9,7 @@ from .views import (
     ExportarInventarioView, AveriasView, RecuperarAveriaView,
     TransferenciaInventarioView,
 )
+from .cuadre_views import CuadreInventarioView, ExportarCuadreView
 
 urlpatterns = [
     # Categorías
@@ -27,6 +28,8 @@ urlpatterns = [
     # Inventario
     path("inventario/",            InventarioListView.as_view(),       name="inventario"),
     path("inventario/exportar/",   ExportarInventarioView.as_view(),   name="exportar_inventario"),
+    path("inventario/cuadre/",          CuadreInventarioView.as_view(), name="cuadre_inventario"),
+    path("inventario/cuadre/exportar/", ExportarCuadreView.as_view(),   name="exportar_cuadre"),
     path(
         "<int:producto_id>/inventario/<int:tienda_id>/ajustar/",
         AjustarInventarioView.as_view(),

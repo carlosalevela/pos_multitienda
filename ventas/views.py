@@ -377,16 +377,24 @@ class VentaDisponibleDevolucionView(APIView):
             )
         }
 
-        productos = []
+        # El precio es lo que el cliente pagó de verdad (con descuentos): es
+        # el mismo que usa el servidor al devolver.
+        from devoluciones.reglas import precios_pagados, bono_pendiente_de_volver
+        precios = precios_pagados(venta)
+        vendidos, nombres = {}, {}
         for d in venta.detalles.all():
-            devuelto   = ya_devuelto.get(d.producto_id, Decimal("0"))
-            disponible = d.cantidad - devuelto
+            vendidos[d.producto_id] = vendidos.get(d.producto_id, Decimal("0")) + d.cantidad
+            nombres[d.producto_id] = d.producto.nombre
+        productos = []
+        for pid, cant in vendidos.items():
+            devuelto   = ya_devuelto.get(pid, Decimal("0"))
+            disponible = cant - devuelto
             if disponible > 0:
                 productos.append({
-                    "producto_id":      d.producto_id,
-                    "producto_nombre":  d.producto.nombre,
-                    "precio_unitario":  float(d.precio_unitario),
-                    "cantidad_vendida": float(d.cantidad),
+                    "producto_id":      pid,
+                    "producto_nombre":  nombres[pid],
+                    "precio_unitario":  float(precios.get(pid, 0)),
+                    "cantidad_vendida": float(cant),
                     "ya_devuelta":      float(devuelto),
                     "disponible":       float(disponible),
                 })
@@ -402,6 +410,9 @@ class VentaDisponibleDevolucionView(APIView):
             "a_credito":       bool(venta.a_credito),
             "saldo_pendiente": float(max(venta.saldo_pendiente, 0)) if venta.a_credito else 0.0,
             "cliente_nombre":  str(venta.cliente) if venta.cliente_id else "Consumidor Final",
+            "cliente_id":      venta.cliente_id,
+            # Lo pagado con bono vuelve como saldo a favor, nunca en plata.
+            "pagado_con_bono": float(bono_pendiente_de_volver(venta)),
         })
 
 
@@ -410,6 +421,12 @@ class CambioPOSView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        # Apagado: la app ya no lo usa y se saltaba las reglas de cambios
+        # (el sobrante cuando lo nuevo vale menos se perdía). Los cambios se
+        # hacen en /api/devoluciones/cambio/.
+        return Response(
+            {"error": "Los cambios se hacen en Devoluciones. Actualiza la app."},
+            status=status.HTTP_410_GONE)
         serializer = CambioPOSSerializer(
             data=request.data,
             context={"request": request},
@@ -471,7 +488,16 @@ class AbonarCreditoView(APIView):
                 {'error': f'El monto supera el saldo pendiente (${saldo:.0f}).'},
                 status=400)
 
-        PagoVenta.objects.create(venta=venta, metodo=metodo, monto=monto)
+        # A qué cuenta entró (transferencia o tarjeta). Sin cuenta (apps
+        # viejas) queda como siempre: no se sabe a cuál entró.
+        cuenta_id = None
+        if metodo != 'efectivo' and request.data.get('cuenta_destino'):
+            from clientes.views import _cuenta_valida
+            cuenta_id = _cuenta_valida(request.data.get('cuenta_destino'), venta.tienda)
+
+        PagoVenta.objects.create(venta=venta, metodo=metodo, monto=monto,
+                                 cuenta_bancaria_id=cuenta_id,
+                                 empleado=request.user)
 
         # Registrar en caja para cuadre: busca la sesión abierta de la tienda
         try:
@@ -491,6 +517,7 @@ class AbonarCreditoView(APIView):
                             descripcion=f"Abono crédito {venta.numero_factura}",
                             referencia_id=venta.id,
                             empleado=request.user,
+                            cuenta_bancaria_id=cuenta_id,
                         )
         except Exception:
             pass  # No bloquear el abono si falla el registro de caja
@@ -561,6 +588,7 @@ class CarteraView(APIView):
                 "saldo_pendiente": float(saldo),
                 "fecha":           v.created_at.isoformat(),
                 "tienda":          v.tienda.nombre if v.tienda else "",
+                "tienda_id":       v.tienda_id,
             })
 
         result = []

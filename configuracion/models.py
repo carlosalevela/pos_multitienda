@@ -60,6 +60,26 @@ class ConfigTienda(models.Model):
         help_text="Días de anticipación para alertar sobre separados próximos a vencer."
     )
 
+    # ── Devoluciones y cambios ────────────────────────────────
+    # Cada tienda decide. Por defecto todo permitido, como antes.
+    POLITICA_PLATA_CHOICES = [
+        ("si",           "Sí, la cajera puede"),
+        ("autorizacion", "Solo con autorización"),
+        ("no",           "No, solo cambios"),
+    ]
+    politica_plata = models.CharField(
+        max_length=15, choices=POLITICA_PLATA_CHOICES, default="si",
+        help_text="¿Se puede devolver plata al cliente?")
+    favor_en_bono = models.BooleanField(
+        default=True,
+        help_text="Lo que se le debe al cliente puede quedar como saldo a favor en un bono.")
+    favor_en_plata = models.BooleanField(
+        default=True,
+        help_text="En un cambio, la diferencia a favor del cliente se puede devolver en plata "
+                  "(sigue la política de plata).")
+    dias_saldo_favor = models.PositiveIntegerField(
+        default=365, help_text="Días de vigencia del bono de saldo a favor.")
+
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -153,6 +173,28 @@ class CuentaBancaria(models.Model):
 
     def __str__(self):
         return f"{self.nombre} ({self.get_tipo_display()})"
+
+
+class SaldoCuenta(models.Model):
+    """Lo que tenía una cuenta al empezar un día, según el banco. Desde ahí
+    se calcula cuánto debería haber. Se pueden poner varios (por ejemplo,
+    uno cada mes con el extracto); vale el de fecha más reciente que no
+    pase del día que se mira. Ninguno se borra."""
+    cuenta     = models.ForeignKey(CuentaBancaria, on_delete=models.CASCADE,
+                                   related_name="saldos")
+    fecha      = models.DateField(help_text="El saldo es al empezar este día.")
+    monto      = models.DecimalField(max_digits=14, decimal_places=2)
+    nota       = models.CharField(max_length=200, blank=True)
+    creado_por = models.ForeignKey("usuarios.Empleado", on_delete=models.SET_NULL,
+                                   null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "cuenta_bancaria_saldo"
+        ordering = ["-fecha", "-created_at"]
+
+    def __str__(self):
+        return f"{self.cuenta} · {self.fecha}: {self.monto}"
 
 
 class ConfigImpresion(models.Model):

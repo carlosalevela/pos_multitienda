@@ -424,7 +424,7 @@ class ResumenCierreView(APIView):
             })
 
         detalle_devs = []
-        for d in base_d.select_related("venta", "cuenta_destino", "producto_reemplazo").prefetch_related("detalles__producto", "reemplazos__producto").order_by("created_at"):
+        for d in base_d.select_related("venta", "cuenta_destino", "producto_reemplazo", "bono_favor", "autorizado_por").prefetch_related("detalles__producto", "reemplazos__producto").order_by("created_at"):
             metodo = d.metodo_pago_diferencia if (d.tipo == "cambio" and d.metodo_pago_diferencia) else d.metodo_devolucion
             reemplazos_lista = [
                 {"nombre": r.producto.nombre, "cantidad": float(r.cantidad), "subtotal": float(r.subtotal)}
@@ -446,6 +446,11 @@ class ResumenCierreView(APIView):
                 "producto_reemplazo":  d.producto_reemplazo.nombre if d.producto_reemplazo else None,
                 "reemplazos":          reemplazos_lista,
                 "detalles":            detalles_lista,
+                "a_bono":              float(d.a_bono or 0),
+                "bono_codigo":         d.bono_favor.codigo if d.bono_favor_id else None,
+                "autorizado_por":      (f"{d.autorizado_por.nombre} {d.autorizado_por.apellido}".strip()
+                                        if d.autorizado_por_id else None),
+                "motivo_plata":        d.motivo_plata or "",
             })
 
         # Ventas anuladas durante este turno

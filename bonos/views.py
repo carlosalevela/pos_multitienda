@@ -1,6 +1,9 @@
+from datetime import date, timedelta
 from decimal import Decimal
 
 from django.db import transaction
+from django.db.models import Count, Max, Q, Sum
+from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -9,6 +12,10 @@ from rest_framework.views import APIView
 from core.permissions import es_superadmin, get_empresa
 
 from .models import Bono, UsoBono
+
+# Bonos que no se vendieron: saldo a favor de un separado cancelado o de una
+# devolución o un cambio. No entró plata nueva.
+SALDO_FAVOR = ('separado', 'devolucion')
 
 
 def _bonos(request):
@@ -23,7 +30,39 @@ from .serializers import (
     BonoSerializer,
     RedimirBonoSerializer,
     ValidarBonoSerializer,
+    estado_real,
+    origen,
 )
+
+
+def _filtro_estado(qs, estado, hoy):
+    """Estados como se ven: "activo" = con saldo y sin vencer; "vencido" =
+    marcado vencido o activo con la fecha pasada; "por_vencer" = activo que
+    vence en los próximos 30 días."""
+    if estado == 'activo':
+        return qs.filter(estado='activo', fecha_vencimiento__gte=hoy)
+    if estado == 'vencido':
+        return qs.filter(Q(estado='vencido') | Q(estado='activo', fecha_vencimiento__lt=hoy))
+    if estado == 'por_vencer':
+        return qs.filter(estado='activo', fecha_vencimiento__gte=hoy,
+                         fecha_vencimiento__lte=hoy + timedelta(days=30))
+    if estado:
+        return qs.filter(estado=estado)
+    return qs
+
+
+def _alcance(request):
+    """Los bonos que puede ver el usuario, con los filtros de empresa y tienda.
+    tienda_id/empresa_id vacíos o 0 = todas (antes la app mandaba tienda 0 para
+    el superadmin y no le salía ninguno)."""
+    qs = _bonos(request)
+    emp = str(request.query_params.get('empresa_id') or '').strip()
+    tie = str(request.query_params.get('tienda_id') or '').strip()
+    if emp.isdigit() and int(emp) > 0 and es_superadmin(request):
+        qs = qs.filter(empresa_id=int(emp))
+    if tie.isdigit() and int(tie) > 0:
+        qs = qs.filter(tienda_origen_id=int(tie))
+    return qs
 
 # Mapa de métodos del mini-POS de bonos → choices de Venta
 _METODO_VENTA = {
@@ -91,6 +130,18 @@ class BonoVenderView(APIView):
                 monto_rec_dec = Decimal(str(monto_recibido))
             except Exception:
                 pass
+
+        # En efectivo no se puede recibir menos que el bono (antes un bono de
+        # $50.000 se creaba recibiendo $20.000).
+        if monto_rec_dec is not None and monto_rec_dec < valor_dec and metodo_pago == 'efectivo':
+            return Response(
+                {'error': f'Recibido ${monto_rec_dec:,.0f} es menos que el bono (${valor_dec:,.0f}).'.replace(',', '.')},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if cliente_id:
+            from clientes.models import Cliente
+            if not Cliente.objects.filter(pk=cliente_id, empresa_id=empresa_id).exists():
+                return Response({'error': 'Cliente no encontrado.'}, status=status.HTTP_400_BAD_REQUEST)
 
         vuelta = max(Decimal('0'), (monto_rec_dec or valor_dec) - valor_dec)
 
@@ -184,9 +235,17 @@ class BonoRedimirView(APIView):
 
         if not bono.esta_vigente:
             return Response(
-                {'error': f'El bono no está vigente (estado: {bono.estado})'},
+                {'error': f'El bono no está vigente (estado: {estado_real(bono)})'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        # La compra tiene que ser de la misma empresa (antes se podía gastar un
+        # bono con una venta de otra empresa) y no estar anulada.
+        from ventas.models import Venta
+        venta = Venta.objects.filter(pk=venta_id, empresa_id=bono.empresa_id).exclude(estado='anulada').first()
+        if venta is None or (tienda_id and venta.tienda_id != tienda_id):
+            return Response({'error': 'La venta no es de esta empresa o tienda.'},
+                            status=status.HTTP_400_BAD_REQUEST)
 
         if monto <= 0:
             return Response(
@@ -226,18 +285,101 @@ class BonoListView(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        qs         = _bonos(self.request).select_related('tienda_origen', 'cliente')
-        empresa_id = self.request.query_params.get('empresa_id')
-        tienda_id  = self.request.query_params.get('tienda_id')
-        estado     = self.request.query_params.get('estado')
-
-        if empresa_id:
-            qs = qs.filter(empresa_id=empresa_id)
-        if tienda_id:
-            qs = qs.filter(tienda_origen_id=tienda_id)
-        if estado:
-            qs = qs.filter(estado=estado)
+        qs = (_alcance(self.request)
+              .select_related('tienda_origen', 'cliente', 'venta_origen')
+              .annotate(n_usos=Count('usos'), ult_uso=Max('usos__created_at')))
+        qs = _filtro_estado(qs, self.request.query_params.get('estado'), timezone.localdate())
+        q = (self.request.query_params.get('q') or '').strip()
+        if q:
+            # Código, cliente o factura (la de la venta del bono o la de una
+            # compra en que se usó).
+            qs = qs.filter(
+                Q(codigo__icontains=q) | Q(cliente__nombre__icontains=q) |
+                Q(cliente__apellido__icontains=q) | Q(venta_origen__numero_factura__icontains=q) |
+                Q(usos__venta__numero_factura__icontains=q)
+            ).distinct()
         return qs
+
+
+class BonoResumenView(APIView):
+    """
+    Resumen para el admin y el superadmin: lo que hay por usar (lo que se le
+    debe a los clientes en mercancía), lo vendido y lo usado en el período,
+    los que vencen pronto, el saldo a favor de separados, cuántos hay en cada
+    estado y, para elegir, cada empresa y tienda con su saldo.
+    Parámetros: empresa_id (superadmin), tienda_id, desde, hasta (AAAA-MM-DD).
+    """
+    permission_classes = [IsAuthenticated]
+
+    MEDIOS = {'efectivo': 'efectivo', 'tarjeta': 'tarjeta', 'transferencia': 'transferencia',
+              'nequi': 'transferencia', 'daviplata': 'transferencia'}
+
+    def get(self, request):
+        if getattr(request.user, 'rol', '') not in ('admin', 'superadmin', 'supervisor'):
+            return Response({'error': 'Sin permiso'}, status=status.HTTP_403_FORBIDDEN)
+        hoy = timezone.localdate()
+        try:
+            desde = date.fromisoformat(request.query_params.get('desde') or hoy.replace(day=1).isoformat())
+            hasta = date.fromisoformat(request.query_params.get('hasta') or hoy.isoformat())
+        except ValueError:
+            return Response({'error': 'Fechas inválidas. Usa AAAA-MM-DD.'}, status=400)
+        if desde > hasta:
+            return Response({'error': 'desde no puede ser después de hasta.'}, status=400)
+
+        base = _alcance(request)
+        vigentes = base.filter(estado='activo', fecha_vencimiento__gte=hoy)
+        def tot(qs, campo='saldo'):
+            r = qs.aggregate(t=Sum(campo), n=Count('id'))
+            return {'total': float(r['t'] or 0), 'cantidad': r['n'] or 0}
+
+        # Vendidos en el período: los que se cobraron en la caja (no los de
+        # saldo a favor) y cuya venta no se anuló.
+        vendidos = (base.exclude(metodo_pago__in=SALDO_FAVOR)
+                    .filter(created_at__date__gte=desde, created_at__date__lte=hasta)
+                    .exclude(venta_origen__estado='anulada'))
+        por_medio = {}
+        for r in vendidos.values('metodo_pago').annotate(t=Sum('valor_original')):
+            m = self.MEDIOS.get(r['metodo_pago'], 'otros')
+            por_medio[m] = por_medio.get(m, 0.0) + float(r['t'] or 0)
+
+        # Usados: compras pagadas con bono en el período.
+        usos = UsoBono.objects.filter(bono__in=base, created_at__date__gte=desde,
+                                      created_at__date__lte=hasta).exclude(venta__estado='anulada')
+        u = usos.aggregate(t=Sum('monto_usado'), n=Count('id'))
+
+        vencidos = _filtro_estado(base, 'vencido', hoy)
+        estados = {e: _filtro_estado(base, e, hoy).count()
+                   for e in ('activo', 'redimido', 'vencido', 'cancelado', 'por_vencer')}
+
+        # Para elegir empresa/tienda: todas las del alcance, aunque no tengan bonos.
+        from tiendas.models import Tienda
+        tiendas = Tienda.objects.select_related('empresa').order_by('empresa__nombre', 'nombre')
+        if not es_superadmin(request):
+            tiendas = tiendas.filter(empresa=get_empresa(request))
+        saldo_tienda = {r['tienda_origen_id']: (float(r['t'] or 0), r['n'])
+                        for r in _bonos(request).filter(estado='activo', fecha_vencimiento__gte=hoy)
+                        .values('tienda_origen_id').annotate(t=Sum('saldo'), n=Count('id'))}
+        empresas = {}
+        for t in tiendas:
+            e = empresas.setdefault(t.empresa_id, {'id': t.empresa_id,
+                                                   'nombre': t.empresa.nombre if t.empresa else '',
+                                                   'saldo': 0.0, 'cantidad': 0, 'tiendas': []})
+            sal, n = saldo_tienda.get(t.id, (0.0, 0))
+            e['tiendas'].append({'id': t.id, 'nombre': t.nombre, 'saldo': sal, 'cantidad': n})
+            e['saldo'] += sal
+            e['cantidad'] += n
+
+        return Response({
+            'periodo': {'desde': desde.isoformat(), 'hasta': hasta.isoformat()},
+            'por_usar': tot(vigentes),
+            'vendidos': {**tot(vendidos, 'valor_original'), 'por_medio': por_medio},
+            'usados': {'total': float(u['t'] or 0), 'cantidad': u['n'] or 0},
+            'por_vencer': tot(_filtro_estado(base, 'por_vencer', hoy)),
+            'vencidos_con_saldo': tot(vencidos.filter(saldo__gt=0)),
+            'saldo_a_favor': tot(vigentes.filter(metodo_pago__in=SALDO_FAVOR)),
+            'estados': estados,
+            'empresas': list(empresas.values()),
+        })
 
 
 class BonoDetailView(generics.RetrieveAPIView):
@@ -246,7 +388,8 @@ class BonoDetailView(generics.RetrieveAPIView):
     lookup_field       = 'codigo'
 
     def get_queryset(self):
-        return _bonos(self.request).prefetch_related('usos__tienda')
+        return (_bonos(self.request).select_related('tienda_origen', 'cliente', 'venta_origen', 'cancelado_por')
+                .prefetch_related('usos__tienda', 'usos__venta'))
 
 
 class BonoCancelarView(APIView):
@@ -272,12 +415,22 @@ class BonoCancelarView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        motivo = str(request.data.get('motivo') or '').strip()[:200]
+        if len(motivo) < 3:
+            return Response({'error': 'Escribe por qué se cancela el bono.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        saldo_perdido = bono.saldo
         bono.saldo  = Decimal('0')
         bono.estado = 'cancelado'
-        bono.save(update_fields=['saldo', 'estado'])
+        bono.cancelado_por = request.user
+        bono.cancelado_at = timezone.now()
+        bono.motivo_cancelacion = motivo
+        bono.save(update_fields=['saldo', 'estado', 'cancelado_por', 'cancelado_at', 'motivo_cancelacion'])
 
         return Response({
             'codigo': bono.codigo,
             'estado': bono.estado,
             'saldo':  str(bono.saldo),
+            'saldo_cancelado': str(saldo_perdido),
         })

@@ -51,6 +51,22 @@ def _resolver_categoria(raw_nombre: str, empresa):
     return categoria
 
 
+def _registrar_stock_inicial(producto, tienda_id, cantidad, empleado,
+                             referencia, observacion):
+    """El stock con que entra un producto nuevo queda como entrada en el kardex."""
+    try:
+        cantidad = Decimal(str(cantidad or 0))
+    except Exception:
+        return
+    if cantidad <= 0:
+        return
+    MovimientoInventario.objects.create(
+        producto=producto, tienda_id=tienda_id, empleado=empleado,
+        tipo="entrada", cantidad=cantidad,
+        referencia_tipo=referencia, observacion=observacion,
+    )
+
+
 # ── Categorías ────────────────────────────────────────────
 class CategoriaListCreateView(generics.ListCreateAPIView):
     serializer_class = CategoriaSerializer
@@ -207,6 +223,11 @@ class ProductoListCreateView(generics.ListCreateAPIView):
                     'stock_maximo': Decimal(str(stock_maximo)),
                 }
             )
+            # El stock con que nace el producto es una entrada: sin esto no
+            # aparecía en entradas ni en el kardex.
+            _registrar_stock_inicial(
+                producto, tienda_id, stock_actual, self.request.user,
+                "producto_nuevo", "Stock inicial al crear el producto")
 
 
 class ProductoDetailView(generics.RetrieveUpdateDestroyAPIView):
@@ -256,8 +277,12 @@ class ProductoDetailView(generics.RetrieveUpdateDestroyAPIView):
                     status=status.HTTP_403_FORBIDDEN)
 
             defaults = {}
+            antes = None
             if stock_actual is not None:
                 defaults['stock_actual'] = Decimal(str(stock_actual))
+                inv_previo = Inventario.objects.select_for_update().filter(
+                    producto=producto, tienda_id=tienda_id).first()
+                antes = inv_previo.stock_actual if inv_previo else Decimal("0")
             if stock_minimo is not None:
                 defaults['stock_minimo'] = Decimal(str(stock_minimo))
             if stock_maximo is not None:
@@ -265,6 +290,16 @@ class ProductoDetailView(generics.RetrieveUpdateDestroyAPIView):
             if defaults:
                 Inventario.objects.update_or_create(
                     producto=producto, tienda_id=tienda_id, defaults=defaults)
+            # Cambiar el stock desde "Editar" es un ajuste: queda en el kardex
+            # con lo que había antes.
+            if antes is not None and defaults['stock_actual'] != antes:
+                MovimientoInventario.objects.create(
+                    producto=producto, tienda_id=tienda_id,
+                    empleado=request.user, tipo="ajuste",
+                    cantidad=defaults['stock_actual'],
+                    referencia_tipo="edicion",
+                    observacion=f"Cambiado al editar el producto (antes {_unidades(antes)})",
+                )
 
         return Response(
             self.get_serializer(producto).data,
@@ -783,6 +818,10 @@ class ImportarProductosView(APIView):
                             tienda   = tienda,
                             defaults = inv_defaults,
                         )
+                        _registrar_stock_inicial(
+                            producto, tienda.id, d.get("stock_actual", 0),
+                            request.user, "importacion",
+                            "Stock inicial al importar desde Excel")
 
                 creados += 1
                 resultados.append({

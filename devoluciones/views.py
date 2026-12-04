@@ -14,6 +14,8 @@ from productos.models import Inventario, MovimientoInventario, Producto
 from ventas.models import PagoVenta, Venta
 from .models import Devolucion, DetalleDevolucion, DetalleReemplazo
 from .serializers import DevolucionSerializer
+from . import reglas
+from .reglas import CERO, Rechazo
 
 
 # ── Helpers ───────────────────────────────────────────────
@@ -158,13 +160,7 @@ def _revertir_stock(devolucion: Devolucion, empleado) -> None:
             observacion=f"Cancelación DEV-{devolucion.id} | "
                         f"{'avería' if detalle.a_averias else 'stock'} revertido",
         )
-    if devolucion.abonado_credito > 0:
-        pago = (PagoVenta.objects
-                .filter(venta=devolucion.venta, metodo="nota_credito",
-                        monto=devolucion.abonado_credito)
-                .order_by("-id").first())
-        if pago:
-            pago.delete()
+    reglas.quitar_abono(devolucion)
 
 
 def _revertir_stock_cambio(devolucion: Devolucion, empleado) -> None:
@@ -230,6 +226,33 @@ def _revertir_stock_cambio(devolucion: Devolucion, empleado) -> None:
             observacion=f"Cancelación DEV-{devolucion.id} | "
                         f"producto entregado devuelto a inventario",
         )
+    # 3) Lo que abonó a la deuda de una venta a crédito.
+    reglas.quitar_abono(devolucion)
+
+
+def _con_precios_de_venta(detalles_data, precios):
+    """Copia de los detalles con el precio que el cliente pagó de verdad.
+    El precio que manda la app se ignora (antes con él se podía devolver más
+    plata de la que se cobró)."""
+    salida = []
+    for item in detalles_data or []:
+        if not isinstance(item, dict):
+            raise Rechazo("Datos de detalle inválidos.")
+        try:
+            prod_id = int(item.get("producto", 0))
+        except (TypeError, ValueError):
+            raise Rechazo("Datos de detalle inválidos.")
+        if prod_id not in precios:
+            raise Rechazo(f"Producto ID {prod_id} no pertenece a esta venta.")
+        salida.append({**item, "precio_unitario": str(precios[prod_id])})
+    return salida
+
+
+def _datos_bono(bono):
+    if bono is None:
+        return {"bono_codigo": None, "bono_saldo": 0, "bono_vence": None}
+    return {"bono_codigo": bono.codigo, "bono_saldo": float(bono.saldo),
+            "bono_vence": bono.fecha_vencimiento.isoformat()}
 
 
 # ── Mixin base ────────────────────────────────────────────
@@ -238,7 +261,7 @@ class _DevolucionMixin:
         qs = scope_qs(
             self.request,
             Devolucion.objects.select_related(
-                "venta", "tienda", "empleado"
+                "venta", "tienda", "empleado", "autorizado_por", "bono_favor"
             ).prefetch_related("detalles__producto", "reemplazos__producto"),
         )
         if (not es_superadmin(self.request) and
@@ -276,14 +299,25 @@ class CrearDevolucionView(APIView):
                           "ventas de otra tienda."},
                 status=status.HTTP_403_FORBIDDEN)
 
-        serializer = DevolucionSerializer(
-            data=request.data, context={"request": request})
+        try:
+            detalles_srv = _con_precios_de_venta(
+                request.data.get("detalles", []), reglas.precios_pagados(venta))
+        except Rechazo as e:
+            return Response({"error": e.mensaje}, status=e.status)
+        datos = {
+            "venta":             venta.id,
+            "metodo_devolucion": request.data.get("metodo_devolucion", "efectivo"),
+            "observaciones":     request.data.get("observaciones", ""),
+            "detalles":          detalles_srv,
+        }
+        serializer = DevolucionSerializer(data=datos, context={"request": request})
         if not serializer.is_valid():
             return Response(
                 serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-        vendido = {d.producto_id: d.cantidad
-                   for d in venta.detalles.all()}
+        vendido = {}
+        for d in venta.detalles.all():
+            vendido[d.producto_id] = vendido.get(d.producto_id, Decimal("0")) + d.cantidad
         ya_devuelto = {
             dd["producto_id"]: dd["total"]
             for dd in (
@@ -295,19 +329,13 @@ class CrearDevolucionView(APIView):
             )
         }
 
-        for item in request.data.get("detalles", []):
+        for item in detalles_srv:
             try:
                 prod_id  = int(item.get("producto", 0))
                 cantidad = Decimal(str(item.get("cantidad", 0)))
             except (TypeError, ValueError):
                 return Response(
                     {"error": "Datos de detalle inválidos."},
-                    status=status.HTTP_400_BAD_REQUEST)
-
-            if prod_id not in vendido:
-                return Response(
-                    {"error": f"Producto ID {prod_id} no pertenece "
-                              f"a esta venta."},
                     status=status.HTTP_400_BAD_REQUEST)
 
             disponible = vendido[prod_id] - ya_devuelto.get(
@@ -318,37 +346,62 @@ class CrearDevolucionView(APIView):
                               f"{disponible} unidades disponibles."},
                     status=status.HTTP_400_BAD_REQUEST)
 
-        # Venta a crédito con saldo: lo devuelto primero abona a la deuda y
-        # solo lo que sobre se le devuelve en plata. Antes bajaba la deuda
-        # Y ADEMÁS se le entregaba la plata.
+        # Lo que se le reconoce al cliente, en este orden:
+        #   1) Venta a crédito con saldo: abona primero a la deuda.
+        #   2) Lo que pagó con un bono: vuelve como saldo a favor, nunca en plata.
+        #   3) El resto: en plata (según la regla de la tienda) o en un bono.
         total = sum((d["subtotal"] for d in serializer.validated_data["detalles"]), Decimal("0"))
         aplicar = Decimal("0")
         if venta.a_credito:
             saldo = venta.saldo_pendiente
             if saldo > 0:
                 aplicar = min(total, saldo)
-        reembolso = total - aplicar
+        resto = total - aplicar
+        forzado_bono = min(resto, reglas.bono_pendiente_de_volver(venta))
         metodo = serializer.validated_data.get("metodo_devolucion", "efectivo")
+        config = reglas.config_de(venta.tienda)
+
         try:
+            if metodo == "saldo_favor":
+                if not config.favor_en_bono and resto > forzado_bono:
+                    raise Rechazo("En esta tienda no se deja saldo a favor.")
+                a_bono = resto
+            else:
+                a_bono = forzado_bono
+            plata = resto - a_bono
+            autorizado_por, motivo_plata = None, ""
             cuenta_destino = None
-            if reembolso > 0:
+            if plata > 0:
+                if metodo not in ("efectivo", "transferencia", "tarjeta"):
+                    raise Rechazo("Elige cómo se devuelve la plata.")
+                autorizado_por, motivo_plata = reglas.autorizar_plata(request, venta.tienda, config)
                 if metodo == "efectivo":
                     _exigir_caja(venta.tienda)
-                elif metodo in ("transferencia", "tarjeta"):
+                else:
                     cuenta_destino = _cuenta_de_tienda(request.data.get("cuenta_destino"), venta.tienda)
+            elif a_bono > 0:
+                metodo = "saldo_favor"
             else:
                 metodo = "nota_credito"   # todo fue a la deuda: no salió plata
         except _Rechazo as e:
             return Response({"error": e.mensaje}, status=status.HTTP_400_BAD_REQUEST)
+        except Rechazo as e:
+            return Response({"error": e.mensaje}, status=e.status)
 
         devolucion = serializer.save(
             empleado=request.user, tienda=venta.tienda,
             cuenta_destino=cuenta_destino, metodo_devolucion=metodo,
-            abonado_credito=aplicar)
+            abonado_credito=aplicar, a_bono=a_bono,
+            autorizado_por=autorizado_por, motivo_plata=motivo_plata)
         _restaurar_stock(devolucion, request.user, venta)
 
         if aplicar > 0:
             PagoVenta.objects.create(venta=venta, metodo="nota_credito", monto=aplicar)
+        bono = None
+        if a_bono > 0:
+            bono = reglas.crear_bono_favor(venta, venta.tienda, a_bono, config)
+            devolucion.bono_favor = bono
+            devolucion.save(update_fields=["bono_favor"])
 
         return Response({
             "detail":          "Devolución procesada correctamente.",
@@ -356,8 +409,10 @@ class CrearDevolucionView(APIView):
             "venta":           venta.numero_factura,
             "total_devuelto":  float(devolucion.total_devuelto),
             "abonado_credito": float(devolucion.abonado_credito),
-            "reembolsado":     float(devolucion.total_devuelto - devolucion.abonado_credito),
+            "a_bono":          float(a_bono),
+            "reembolsado":     float(plata),
             "metodo":          devolucion.metodo_devolucion,
+            **_datos_bono(bono),
             "productos_devueltos": [
                 {
                     "producto": d.producto.nombre,
@@ -393,14 +448,19 @@ class CambioProductoView(APIView):
                           "de otra tienda."},
                 status=status.HTTP_403_FORBIDDEN)
 
-        detalles_data = request.data.get("detalles", [])
-        if not detalles_data:
+        if not request.data.get("detalles"):
             return Response(
                 {"error": "Debes incluir al menos un producto a devolver."},
                 status=status.HTTP_400_BAD_REQUEST)
+        try:
+            detalles_data = _con_precios_de_venta(
+                request.data.get("detalles", []), reglas.precios_pagados(venta))
+        except Rechazo as e:
+            return Response({"error": e.mensaje}, status=e.status)
 
-        vendido = {d.producto_id: d.cantidad
-                   for d in venta.detalles.all()}
+        vendido = {}
+        for d in venta.detalles.all():
+            vendido[d.producto_id] = vendido.get(d.producto_id, Decimal("0")) + d.cantidad
         ya_devuelto = {
             dd["producto_id"]: dd["total"]
             for dd in (
@@ -417,17 +477,10 @@ class CambioProductoView(APIView):
             try:
                 prod_id         = int(item.get("producto", 0))
                 cantidad        = Decimal(str(item.get("cantidad", 0)))
-                precio_unitario = Decimal(
-                    str(item.get("precio_unitario", 0)))
-            except (TypeError, ValueError):
+                precio_unitario = Decimal(str(item["precio_unitario"]))
+            except (TypeError, ValueError, ArithmeticError):
                 return Response(
                     {"error": "Datos de detalle inválidos."},
-                    status=status.HTTP_400_BAD_REQUEST)
-
-            if prod_id not in vendido:
-                return Response(
-                    {"error": f"Producto ID {prod_id} no pertenece "
-                              f"a esta venta."},
                     status=status.HTTP_400_BAD_REQUEST)
 
             disponible = vendido[prod_id] - ya_devuelto.get(
@@ -460,7 +513,7 @@ class CambioProductoView(APIView):
             try:
                 prod_r_id  = int(item_r.get("producto", 0))
                 cant_r     = Decimal(str(item_r.get("cantidad", 0)))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, ArithmeticError):
                 return Response(
                     {"error": "Datos de producto de reemplazo inválidos."},
                     status=status.HTTP_400_BAD_REQUEST)
@@ -505,9 +558,6 @@ class CambioProductoView(APIView):
             })
 
         diferencia             = total_reemplazo - total_devuelto
-        tipo_diferencia        = ("cobrar"   if diferencia > 0
-                                  else "devolver" if diferencia < 0
-                                  else "exacto")
         metodo_pago_diferencia = request.data.get(
             "metodo_pago_diferencia", "") or ""
         monto_recibido         = request.data.get("monto_recibido", None)
@@ -517,13 +567,18 @@ class CambioProductoView(APIView):
         else:
             try:
                 monto_recibido = Decimal(str(monto_recibido))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, ArithmeticError):
                 return Response(
                     {"error": "El monto recibido es inválido."},
                     status=status.HTTP_400_BAD_REQUEST)
 
         cambio_entregado = Decimal("0")
-        if tipo_diferencia == "cobrar":
+        abonado = a_bono = plata = Decimal("0")
+        autorizado_por, motivo_plata = None, ""
+        config = reglas.config_de(venta.tienda)
+
+        if diferencia > 0:
+            tipo_diferencia = "cobrar"
             if not metodo_pago_diferencia:
                 return Response(
                     {"error": "Debes indicar el método de pago de la diferencia."},
@@ -538,6 +593,55 @@ class CambioProductoView(APIView):
                     status=status.HTTP_400_BAD_REQUEST)
             if metodo_pago_diferencia == "efectivo":
                 cambio_entregado = monto_recibido - diferencia
+        elif diferencia < 0:
+            # Lo nuevo vale menos. En este orden:
+            #   1) venta a crédito con saldo: abona a la deuda;
+            #   2) lo que pagó con un bono vuelve como saldo a favor;
+            #   3) el resto, como diga la tienda: bono y/o plata. Si no
+            #      permite ninguno, el cambio tiene que ser por igual o más.
+            debe = -diferencia
+            if venta.a_credito and venta.saldo_pendiente > 0:
+                abonado = min(debe, venta.saldo_pendiente)
+            resto = debe - abonado
+            forzado = min(resto, reglas.bono_pendiente_de_volver(venta))
+            libre = resto - forzado
+            destino = request.data.get("destino_diferencia") or (
+                "plata" if metodo_pago_diferencia else "")
+            plata_permitida = config.favor_en_plata and config.politica_plata != "no"
+            try:
+                if libre > 0:
+                    if not config.favor_en_bono and not plata_permitida:
+                        raise Rechazo(
+                            f"En esta tienda el cambio tiene que ser por {total_devuelto:,.0f} o más: "
+                            f"faltan {libre:,.0f}.".replace(",", "."))
+                    if destino == "bono":
+                        if not config.favor_en_bono:
+                            raise Rechazo("En esta tienda no se deja saldo a favor.")
+                    elif destino == "plata":
+                        if not plata_permitida:
+                            raise Rechazo(
+                                "En esta tienda no se devuelve la diferencia en plata."
+                                + (" Déjala como saldo a favor." if config.favor_en_bono
+                                   else f" El cambio tiene que ser por {total_devuelto:,.0f} o más."
+                                   .replace(",", ".")))
+                        if metodo_pago_diferencia not in ("efectivo", "transferencia", "tarjeta"):
+                            raise Rechazo("Elige cómo se devuelve la diferencia.")
+                        autorizado_por, motivo_plata = reglas.autorizar_plata(
+                            request, venta.tienda, config)
+                    else:
+                        raise Rechazo("Elige qué hacer con la diferencia: saldo a favor o plata.")
+            except Rechazo as e:
+                return Response({"error": e.mensaje}, status=e.status)
+            a_bono = forzado + (libre if destino == "bono" else Decimal("0"))
+            plata = libre if destino == "plata" else Decimal("0")
+            if plata > 0:
+                tipo_diferencia = "devolver"
+            else:
+                tipo_diferencia = "saldo_favor" if a_bono > 0 else "exacto"
+                metodo_pago_diferencia = ""
+        else:
+            tipo_diferencia = "exacto"
+            metodo_pago_diferencia = ""
 
         # Usar primer reemplazo para el campo legacy en Devolucion
         primer = reemplazos_procesados[0]
@@ -556,7 +660,7 @@ class CambioProductoView(APIView):
 
         try:
             cuenta_destino = None
-            if diferencia != 0:
+            if diferencia > 0 or plata > 0:
                 if metodo_pago_diferencia == "efectivo":
                     _exigir_caja(venta.tienda)
                 elif metodo_pago_diferencia in ("transferencia", "tarjeta"):
@@ -571,6 +675,8 @@ class CambioProductoView(APIView):
             # Si alguno viene dañado, el motivo general queda como avería.
             motivo_cambio = ("averia" if any(d.get("estado") != "bueno" for d in detalles_data)
                              else "gusto")
+        # diferencia: en "cobrar" lo que pagó; en "devolver" la plata que
+        # salió; en "saldo_favor" lo que quedó en el bono.
         devolucion = serializer.save(
             empleado=request.user,
             tienda=venta.tienda,
@@ -579,18 +685,31 @@ class CambioProductoView(APIView):
             producto_reemplazo=primer["producto"],
             cantidad_reemplazo=primer["cantidad"],
             total_reemplazo=total_reemplazo,
-            diferencia=abs(diferencia),
+            diferencia=(diferencia if diferencia > 0
+                        else plata if plata > 0 else a_bono),
             tipo_diferencia=tipo_diferencia,
             metodo_pago_diferencia=metodo_pago_diferencia,
-            monto_recibido=monto_recibido,
+            monto_recibido=monto_recibido if diferencia > 0 else None,
             cambio_entregado=cambio_entregado,
             cuenta_destino=cuenta_destino,
+            abonado_credito=abonado,
+            a_bono=a_bono,
+            autorizado_por=autorizado_por,
+            motivo_plata=motivo_plata,
         )
 
         if not por_producto:
             devolucion.detalles.update(
                 a_averias=motivo_cambio in ("averia", "producto_danado"))
         _restaurar_stock_cambio(devolucion, request.user, venta)
+
+        if abonado > 0:
+            PagoVenta.objects.create(venta=venta, metodo="nota_credito", monto=abonado)
+        bono = None
+        if a_bono > 0:
+            bono = reglas.crear_bono_favor(venta, venta.tienda, a_bono, config)
+            devolucion.bono_favor = bono
+            devolucion.save(update_fields=["bono_favor"])
 
         # Descontar stock y registrar movimiento por cada reemplazo
         DetalleReemplazo.objects.bulk_create([
@@ -626,11 +745,14 @@ class CambioProductoView(APIView):
             "tipo":                   devolucion.tipo,
             "total_devuelto":         float(total_devuelto),
             "total_reemplazo":        float(total_reemplazo),
-            "diferencia":             float(abs(diferencia)),
+            "diferencia":             float(devolucion.diferencia or 0),
             "tipo_diferencia":        tipo_diferencia,
             "metodo_pago_diferencia": metodo_pago_diferencia or None,
-            "monto_recibido":         float(monto_recibido) if monto_recibido is not None else None,
+            "monto_recibido":         float(monto_recibido) if (monto_recibido is not None and diferencia > 0) else None,
             "cambio_entregado":       float(cambio_entregado),
+            "abonado_credito":        float(abonado),
+            "a_bono":                 float(a_bono),
+            **_datos_bono(bono),
             "productos_reemplazo": [
                 {
                     "id":              r["producto"].id,
@@ -674,6 +796,13 @@ class CancelarDevolucionView(APIView):
                 {"error": "La devolución ya está cancelada."},
                 status=status.HTTP_400_BAD_REQUEST)
 
+        # El bono de saldo a favor que creó se cancela con ella; si ya se
+        # usó, no se puede cancelar (antes de tocar el stock).
+        try:
+            reglas.cancelar_bono_favor(devolucion, request.user)
+        except Rechazo as e:
+            return Response({"error": e.mensaje}, status=e.status)
+
         if devolucion.tipo == "cambio":
             _revertir_stock_cambio(devolucion, request.user)
         else:
@@ -685,6 +814,40 @@ class CancelarDevolucionView(APIView):
             "detail":        "Devolución cancelada. El stock fue revertido.",
             "devolucion_id": devolucion.id,
         }, status=status.HTTP_200_OK)
+
+
+# ── Quién puede autorizar que salga plata ─────────────────
+class AutorizadoresView(APIView):
+    """GET /api/devoluciones/autorizadores/?tienda_id=<id>
+    Supervisores de esa tienda y admins de la empresa, para el selector de
+    "Quién autoriza". También dice la regla de la tienda."""
+    permission_classes = [EsAdminSupervisorOCajero]
+
+    def get(self, request):
+        from tiendas.models import Tienda
+        try:
+            filtro = {"pk": int(request.query_params.get("tienda_id") or request.user.tienda_id or 0)}
+        except (TypeError, ValueError):
+            return Response({"error": "Tienda inválida."}, status=400)
+        if not es_superadmin(request):
+            filtro["empresa"] = get_empresa(request)
+        tienda = Tienda.objects.filter(**filtro).first()
+        if tienda is None:
+            return Response({"error": "Tienda no encontrada."}, status=404)
+        if request.user.rol in ("supervisor", "cajero") and _es_otra_tienda(request.user, tienda.id):
+            return Response({"error": "Solo puedes ver tu tienda."}, status=403)
+        config = reglas.config_de(tienda)
+        return Response({
+            "politica_plata": config.politica_plata,
+            "favor_en_bono":  config.favor_en_bono,
+            "favor_en_plata": config.favor_en_plata,
+            "dias_saldo_favor": config.dias_saldo_favor,
+            "yo_autorizo":    reglas.puede_autorizar(request.user, tienda),
+            "autorizadores": [
+                {"id": e.id, "nombre": f"{e.nombre} {e.apellido}".strip(), "rol": e.rol}
+                for e in reglas.autorizadores(tienda)
+            ],
+        })
 
 
 # ── Listado de devoluciones ───────────────────────────────

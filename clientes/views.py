@@ -922,6 +922,8 @@ class CreditosClienteView(APIView):
                 'saldo_pendiente':  float(max(saldo, Decimal('0'))),
                 'fecha':            v.created_at.isoformat(),
                 'estado_credito':   'pagado' if saldo <= 0 else 'pendiente',
+                # Para elegir a qué cuenta de esa tienda entra un abono.
+                'tienda_id':        v.tienda_id,
             })
 
         return Response({

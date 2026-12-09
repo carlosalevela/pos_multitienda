@@ -290,16 +290,29 @@ class ProductoDetailView(generics.RetrieveUpdateDestroyAPIView):
             if defaults:
                 Inventario.objects.update_or_create(
                     producto=producto, tienda_id=tienda_id, defaults=defaults)
-            # Cambiar el stock desde "Editar" es un ajuste: queda en el kardex
-            # con lo que había antes.
-            if antes is not None and defaults['stock_actual'] != antes:
-                MovimientoInventario.objects.create(
-                    producto=producto, tienda_id=tienda_id,
-                    empleado=request.user, tipo="ajuste",
-                    cantidad=defaults['stock_actual'],
-                    referencia_tipo="edicion",
-                    observacion=f"Cambiado al editar el producto (antes {_unidades(antes)})",
-                )
+            # Cambiar el stock desde "Editar" queda en el kardex:
+            # - si sube, es una entrada por lo que se agregó (cuenta en
+            #   "Entradas del mes" y en la lista de entradas);
+            # - si baja, es un ajuste que deja el stock en el valor nuevo.
+            nuevo = defaults.get('stock_actual')
+            if antes is not None and nuevo != antes:
+                if nuevo > antes:
+                    MovimientoInventario.objects.create(
+                        producto=producto, tienda_id=tienda_id,
+                        empleado=request.user, tipo="entrada",
+                        cantidad=nuevo - antes,
+                        referencia_tipo="edicion",
+                        observacion=(f"Agregado al editar el producto "
+                                     f"(antes {_unidades(antes)}, ahora {_unidades(nuevo)})"),
+                    )
+                else:
+                    MovimientoInventario.objects.create(
+                        producto=producto, tienda_id=tienda_id,
+                        empleado=request.user, tipo="ajuste",
+                        cantidad=nuevo,
+                        referencia_tipo="edicion",
+                        observacion=f"Cambiado al editar el producto (antes {_unidades(antes)})",
+                    )
 
         return Response(
             self.get_serializer(producto).data,
@@ -1815,3 +1828,108 @@ class CodigoNuevoView(APIView):
 
     def get(self, request):
         return Response({"codigo": generar_codigo_barras_interno()})
+
+
+def _nombre_comparable(n):
+    """Para comparar nombres: sin tildes, sin mayúsculas y sin espacios de más."""
+    import unicodedata
+    n = unicodedata.normalize("NFKD", n or "")
+    n = "".join(c for c in n if not unicodedata.combining(c))
+    return " ".join(n.upper().split())
+
+
+class PlantillaReorganizarView(APIView):
+    """Plantilla de Excel para reorganizar el inventario de una tienda
+    (separar por diseño, agotados y productos nuevos). Solo admin.
+      GET  ?tienda_id=  → descarga la plantilla con los productos de hoy.
+      POST archivo, tienda_id, aplicar=0|1 → lo que va a hacer (aplicar=0)
+           o lo guarda (aplicar=1). Si hay errores no guarda nada."""
+    permission_classes = [EsAdmin]
+
+    def _tienda(self, request, tienda_id):
+        try:
+            t = Tienda.objects.get(id=int(tienda_id))
+        except (TypeError, ValueError, Tienda.DoesNotExist):
+            raise ValidationError({"error": "Elige la tienda."})
+        if not es_superadmin(request) and t.empresa_id != getattr(get_empresa(request), "id", None):
+            raise PermissionDenied("Esa tienda no es de tu empresa.")
+        return t
+
+    def get(self, request):
+        from .plantilla_reorg import generar
+        t = self._tienda(request, request.query_params.get("tienda_id"))
+        datos = generar(t)
+        nombre = "plantilla_inventario_" + "".join(c if c.isalnum() else "_" for c in t.nombre.lower()) + ".xlsx"
+        r = HttpResponse(datos, content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        r["Content-Disposition"] = f'attachment; filename="{nombre}"'
+        return r
+
+    def post(self, request):
+        from .plantilla_reorg import PlantillaInvalida, aplicar, leer, resumen
+        t = self._tienda(request, request.data.get("tienda_id"))
+        archivo = request.FILES.get("archivo")
+        if not archivo:
+            return Response({"error": "Sube la plantilla llena."}, status=400)
+        if archivo.size > 10 * 1024 * 1024:
+            return Response({"error": "El archivo es muy grande (máximo 10 MB)."}, status=400)
+        try:
+            plan, errores, avisos = leer(archivo, t)
+        except PlantillaInvalida as e:
+            return Response({"error": str(e)}, status=400)
+        if str(request.data.get("aplicar", "")) not in ("1", "true"):
+            return Response(resumen(plan, errores, avisos))
+        if errores:
+            return Response({**resumen(plan, errores, avisos),
+                             "error": "Corrige los errores de la plantilla y vuelve a subirla."}, status=400)
+        etiquetas = aplicar(plan, t, request.user)
+        return Response({**resumen(plan, errores, avisos, creados=etiquetas), "guardado": True})
+
+
+class RevisarNuevosView(APIView):
+    """POST productos/revisar-nuevos/ → antes de crear productos nuevos (en una
+    orden o en Inventario), dice por cada uno:
+      • codigo_en_uso: productos activos que ya tienen el código escrito
+        (la mercancía nueva debe llevar código propio);
+      • parecidos: productos activos con el mismo nombre (y el mismo precio,
+        si se manda), para preguntar «¿es el mismo diseño?».
+    Cuerpo: {"items": [{"nombre", "codigo", "precio_venta"?, "excluir"?}]}"""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        items = request.data.get("items")
+        if not isinstance(items, list):
+            return Response({"error": "Falta la lista de productos."}, status=400)
+        base = Producto.objects.filter(activo=True)
+        if not es_superadmin(request):
+            base = base.filter(empresa=get_empresa(request))
+        stock = Sum("inventarios__stock_actual")
+
+        def fila(p):
+            return {"id": p.id, "nombre": p.nombre, "codigo_barras": p.codigo_barras or "",
+                    "precio_venta": float(p.precio_venta or 0), "stock": float(p.unidades or 0)}
+
+        # Nombres de toda la empresa una sola vez (son pocos miles a lo sumo).
+        por_nombre = {}
+        for p in base.annotate(unidades=stock).order_by("id"):
+            por_nombre.setdefault(_nombre_comparable(p.nombre), []).append(p)
+
+        salida = []
+        for it in items[:300]:
+            it = it if isinstance(it, dict) else {}
+            excluir = it.get("excluir")
+            codigo = str(it.get("codigo") or "").strip()
+            en_uso = []
+            if codigo:
+                en_uso = [fila(p) for p in base.filter(codigo_barras__iexact=codigo)
+                          .exclude(id=excluir).annotate(unidades=stock).order_by("id")[:20]]
+            try:
+                precio = float(it.get("precio_venta")) if it.get("precio_venta") not in (None, "") else None
+            except (TypeError, ValueError):
+                precio = None
+            if precio is not None and precio <= 0:
+                precio = None
+            nombre_c = _nombre_comparable(it.get("nombre"))
+            parecidos = [fila(p) for p in (por_nombre.get(nombre_c, []) if nombre_c else [])
+                         if p.id != excluir and (precio is None or float(p.precio_venta or 0) == precio)][:20]
+            salida.append({"codigo_en_uso": en_uso, "parecidos": parecidos})
+        return Response({"items": salida})

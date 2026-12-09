@@ -18,7 +18,8 @@ Cómo afecta el stock cada movimiento (igual que el kardex de la app):
   transferencia                +cantidad (la salida viene en negativo)
   dano  manual                 −cantidad (pasa del stock a averías)
   dano  otros                  no toca el stock (va directo a averías o sale de ellas)
-  ajuste manual / edicion      el stock queda en `cantidad`
+  entrada edicion              +cantidad (stock subido al editar el producto)
+  ajuste manual / edicion      el stock queda en `cantidad` (bajado al editar)
   ajuste cancelacion_*         −cantidad si salió del stock, nada si salió de averías
 """
 from collections import defaultdict
@@ -150,6 +151,9 @@ def calcular(tienda, desde):
             elif m["tipo"] == "ajuste" and ref == "edicion":
                 revisar.append(_rev(m, p, "Cambiado al editar",
                                     f"quedó en {_u(stock)} (antes {_u(antes)})", quien))
+            elif m["tipo"] == "entrada" and ref == "edicion":
+                revisar.append(_rev(m, p, "Agregado al editar",
+                                    f"+{_u(m['cantidad'])} und, quedó en {_u(stock)}", quien))
         if habia is None:
             habia = stock  # sin movimientos en el período
         if averias_periodo >= 2:

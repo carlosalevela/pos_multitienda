@@ -353,7 +353,7 @@ class BonoResumenView(APIView):
 
         # Para elegir empresa/tienda: todas las del alcance, aunque no tengan bonos.
         from tiendas.models import Tienda
-        tiendas = Tienda.objects.select_related('empresa').order_by('empresa__nombre', 'nombre')
+        tiendas = Tienda.objects.filter(es_bodega=False).select_related('empresa').order_by('empresa__nombre', 'nombre')
         if not es_superadmin(request):
             tiendas = tiendas.filter(empresa=get_empresa(request))
         saldo_tienda = {r['tienda_origen_id']: (float(r['t'] or 0), r['n'])

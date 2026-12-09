@@ -672,7 +672,7 @@ class DashboardAdminView(APIView):
         balance_mensual = round(float(ventas_mes) - float(gastos_mes), 2)
 
         # ── KPI 4: Compras pendientes ──────────────────────
-        compra_qs = scope_qs(request, Compra.objects.filter(estado="pendiente"))
+        compra_qs = scope_qs(request, Compra.objects.filter(estado__in=["pendiente", "parcial"]))
         if tienda_id:
             compra_qs = compra_qs.filter(tienda_id=tienda_id)
         compras_pendientes = compra_qs.count()
@@ -730,7 +730,7 @@ class DashboardAdminView(APIView):
         # ── Desempeño por tienda ───────────────────────────
         tienda_qs = scope_qs(
             request,
-            Tienda.objects.filter(activo=True),
+            Tienda.objects.filter(activo=True, es_bodega=False),
             campo_empresa="empresa",
         )
         if tienda_id:

@@ -2,7 +2,7 @@ from django.urls import path
 from .views import (
     CategoriaListCreateView, CategoriaDetailView,
     ProductoListCreateView, ProductoDetailView,
-    BuscarProductoPOSView, CodigosRepetidosView, CodigoNuevoView, InventarioListView,
+    BuscarProductoPOSView, CodigosRepetidosView, CodigoNuevoView, RevisarNuevosView, PlantillaReorganizarView, InventarioListView,
     AjustarInventarioView, MovimientosProductoView,
     TopProductosView, ReactivarProductoView, ImportarProductosView,
     DashboardInventarioView, MovimientosRecientesView,
@@ -10,6 +10,9 @@ from .views import (
     TransferenciaInventarioView,
 )
 from .cuadre_views import CuadreInventarioView, ExportarCuadreView
+from .reorganizar_views import (
+    BajaSinExistenciasView, CodigoPropioView, ReorganizarView, SepararDisenoView, UnirDuplicadosView,
+)
 
 urlpatterns = [
     # Categorías
@@ -22,6 +25,13 @@ urlpatterns = [
     path("buscar/",              BuscarProductoPOSView.as_view(),   name="buscar_producto"),
     path("codigos-repetidos/",   CodigosRepetidosView.as_view(),    name="codigos_repetidos"),
     path("codigo-nuevo/",        CodigoNuevoView.as_view(),         name="codigo_nuevo"),
+    path("revisar-nuevos/",      RevisarNuevosView.as_view(),       name="revisar_nuevos"),
+    path("plantilla-reorganizar/", PlantillaReorganizarView.as_view(), name="plantilla_reorganizar"),
+    path("reorganizar/",               ReorganizarView.as_view(),        name="reorganizar"),
+    path("reorganizar/separar/",       SepararDisenoView.as_view(),      name="reorganizar_separar"),
+    path("reorganizar/codigo-propio/", CodigoPropioView.as_view(),       name="reorganizar_codigo_propio"),
+    path("reorganizar/unir/",          UnirDuplicadosView.as_view(),     name="reorganizar_unir"),
+    path("reorganizar/baja/",          BajaSinExistenciasView.as_view(), name="reorganizar_baja"),
     path("<int:pk>/",            ProductoDetailView.as_view(),      name="producto_detail"),
     path("<int:pk>/reactivar/",  ReactivarProductoView.as_view(),   name="reactivar-producto"),
 

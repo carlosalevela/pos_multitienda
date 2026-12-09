@@ -36,7 +36,7 @@ class DetalleVentaSerializer(serializers.ModelSerializer):
         fields = [
             "id", "producto", "producto_nombre", "categoria_nombre",
             "cantidad", "precio_unitario",
-            "descuento", "subtotal"
+            "descuento", "subtotal", "mayoreo_manual"
         ]
         read_only_fields = ["id", "subtotal"]
 

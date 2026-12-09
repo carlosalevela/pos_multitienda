@@ -259,16 +259,19 @@ class AppVersionView(APIView):
     permission_classes = [AllowAny]
 
     # Actualiza estos valores al publicar una nueva versión
-    LATEST_VERSION = "1.6.4"
-    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.4/POS_Multitienda_Setup.exe"
-    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.4/app-release.apk"
+    LATEST_VERSION = "1.6.5"
+    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.5/POS_Multitienda_Setup.exe"
+    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.5/app-release.apk"
     # Qué trae (se muestra en la ventana de actualizar). Cortas, para el cajero.
     NOTAS = [
-        "Contabilidad: pestaña Cuentas, con cuánto debería haber en cada cuenta.",
-        "Inventario: cuadre contra ventas y entradas que no quedaban registradas.",
-        "Devoluciones: cada tienda pone sus reglas (plata, saldo a favor o cambio).",
-        "Bonos: pantalla nueva para el admin en el celular y errores corregidos.",
-        "Aviso de versión nueva con mejor diseño; tocar la versión busca actualizaciones.",
+        "Vender nuevo: Vender → Cobrar → Venta lista, más grande y claro.",
+        "Por mayor a mano con el botón MAYOR (solo en tiendas con mayoreo).",
+        "Cobrar: escribe lo que recibe y ve el cambio; transferencia con su cuenta.",
+        "La sesión dura todo el día: ya no pide volver a entrar.",
+        "Cierre de caja: el recibo sale siempre, con «Reintentar» si falla.",
+        "Con internet lento la venta ya no se registra dos veces.",
+        "Recibir mercancía nuevo: factura PDF, % de ganancia y bodega central.",
+        "Productos con código propio e inventario Reorganizar con Excel.",
     ]
     # True solo para arreglos que no pueden esperar: la app pide actualizar
     # al terminar la venta o el cierre en curso, y no deja seguir sin hacerlo.

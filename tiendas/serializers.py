@@ -16,6 +16,7 @@ class TiendaSerializer(serializers.ModelSerializer):
             "ciudad",
             "nit",
             "activo",
+            "es_bodega",
             "empresa",
             "empresa_nombre",
             "total_empleados",
@@ -24,6 +25,7 @@ class TiendaSerializer(serializers.ModelSerializer):
         read_only_fields = [
             "id",
             "created_at",
+            "es_bodega",
             "empresa",
             "empresa_nombre",
             "total_empleados",
@@ -38,4 +40,4 @@ class TiendaSerializer(serializers.ModelSerializer):
 class TiendaSimpleSerializer(serializers.ModelSerializer):
     class Meta:
         model = Tienda
-        fields = ["id", "nombre", "ciudad"]
+        fields = ["id", "nombre", "ciudad", "es_bodega"]

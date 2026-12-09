@@ -133,6 +133,8 @@ class DetalleVenta(models.Model):
     costo_unitario  = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     descuento       = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     subtotal        = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    # El cajero lo cobró al por mayor sin llegar a la cantidad mínima.
+    mayoreo_manual  = models.BooleanField(default=False)
 
     def __str__(self):
         return f"{self.venta.numero_factura} - {self.producto.nombre}"

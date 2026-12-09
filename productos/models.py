@@ -158,7 +158,9 @@ class MovimientoInventario(models.Model):
 def generar_codigo_barras_interno():
     codigos = (
         Producto.objects
-        .filter(codigo_barras__regex=r'^1\d{7,}$')
+        # Solo la serie interna de 8 dígitos (10000001, 10000002…): un código de
+        # fábrica de 13 dígitos que empiece por 1 no debe hacer saltar la serie.
+        .filter(codigo_barras__regex=r'^1\d{7}$')
         .values_list('codigo_barras', flat=True)
     )
     if not codigos.exists():

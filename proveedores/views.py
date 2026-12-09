@@ -1,8 +1,14 @@
+import difflib
 import io
 import re
+import unicodedata
+from decimal import Decimal, InvalidOperation
+
 import pdfplumber
 
 from django.db import transaction
+from django.db.models import OuterRef, Subquery
+from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import generics
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -12,7 +18,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from core.permissions import EsAdmin, EsAdminOSupervisor, es_superadmin, get_empresa, scope_qs, ajenos_a_empresa
-from .models import Proveedor, Compra, DistribucionDetalle
+from .models import Proveedor, Compra, DistribucionDetalle, FacturaCompra
+from tiendas.models import Tienda, bodega_de
 from .serializers import ProveedorSerializer, ProveedorSimpleSerializer, CompraSerializer
 from productos.models import Inventario, MovimientoInventario, Producto, generar_codigo_barras_interno
 from caja.models import SesionCaja
@@ -21,13 +28,16 @@ from contabilidad.models import Gasto
 
 # ── Pago a proveedores ────────────────────────────────────────
 
-def registrar_pago_proveedor(request, compra, tienda, datos):
+def registrar_pago_proveedor(request, compra, tienda, datos, monto=None):
     """Crea el gasto de 'Proveedor' por lo que se le pagó a [compra].
 
     datos: metodo_pago ('efectivo' | 'transferencia'), cuenta_bancaria,
     fecha (no futura) y de_caja (solo efectivo de hoy: va al cierre de la
     caja abierta). Sin metodo_pago (apps viejas) queda como transferencia
     sin caja, que es lo que no descuadra ningún cierre.
+
+    monto: lo que se paga ahora (lo que llegó en esta recepción); sin él,
+    el total de la compra.
     """
     from datetime import date as _date
     from configuracion.models import CuentaBancaria
@@ -60,23 +70,43 @@ def registrar_pago_proveedor(request, compra, tienda, datos):
         tienda=tienda, empleado=request.user, sesion_caja=sesion,
         categoria="Proveedor",
         descripcion=f"{compra.numero_orden} — {compra.proveedor.nombre}",
-        monto=compra.total, metodo_pago=metodo, cuenta_bancaria=cuenta,
+        monto=compra.total if monto is None else monto, metodo_pago=metodo, cuenta_bancaria=cuenta,
         visibilidad="solo_admin", fecha=fecha,
     )
 
 
 def tienda_de_compra(compra):
-    """La tienda de la compra, o la primera de su reparto si es multi-tienda."""
-    if compra.tienda_id:
+    """La tienda donde queda el pago: la de la compra, o la primera de su
+    reparto. Nunca la bodega central (no tiene caja ni sale en las cuentas
+    por tienda): si todo fue a bodega, la primera tienda de la empresa."""
+    if compra.tienda_id and not compra.tienda.es_bodega:
         return compra.tienda
     for d in compra.detalles.all():
-        primera = d.distribuciones.select_related("tienda").first()
-        if primera:
-            return primera.tienda
-    return None
+        for dist in d.distribuciones.select_related("tienda").order_by("id"):
+            if not dist.tienda.es_bodega:
+                return dist.tienda
+    return (Tienda.objects
+            .filter(empresa_id=compra.proveedor.empresa_id, es_bodega=False, activo=True)
+            .order_by("id").first())
 
 
 # ── Proveedores ───────────────────────────────────────────────
+
+def _nit_libre(serializer, empresa_id):
+    """Un NIT solo puede estar una vez por empresa: avisa con el nombre del
+    que ya lo tiene (antes la base fallaba con error 500)."""
+    nit = serializer.validated_data.get("nit")
+    if not nit or not empresa_id:
+        return
+    otro = Proveedor.objects.filter(empresa_id=empresa_id, nit=nit)
+    if serializer.instance is not None:
+        otro = otro.exclude(pk=serializer.instance.pk)
+    otro = otro.first()
+    if otro:
+        raise ValidationError({"nit": [
+            f"Ya hay un proveedor con el NIT {nit}: {otro.nombre}"
+            + ("" if otro.activo else " (desactivado)") + "."]})
+
 
 class ProveedorListCreateView(generics.ListCreateAPIView):
     serializer_class   = ProveedorSerializer
@@ -111,9 +141,12 @@ class ProveedorListCreateView(generics.ListCreateAPIView):
             if not empresa_id:
                 raise PermissionDenied(
                     "El superadmin debe especificar una empresa.")
+            _nit_libre(serializer, empresa_id)
             serializer.save(empresa_id=empresa_id)
         else:
-            serializer.save(empresa=get_empresa(self.request))
+            empresa = get_empresa(self.request)
+            _nit_libre(serializer, getattr(empresa, "id", None))
+            serializer.save(empresa=empresa)
 
 
 class ProveedorDetailView(generics.RetrieveUpdateDestroyAPIView):
@@ -129,12 +162,15 @@ class ProveedorDetailView(generics.RetrieveUpdateDestroyAPIView):
     def perform_update(self, serializer):
         if es_superadmin(self.request):
             empresa_id = self.request.data.get("empresa_id")
+            _nit_libre(serializer, empresa_id or serializer.instance.empresa_id)
             if empresa_id:
                 serializer.save(empresa_id=empresa_id)
             else:
                 serializer.save()
         else:
-            serializer.save(empresa=get_empresa(self.request))
+            empresa = get_empresa(self.request)
+            _nit_libre(serializer, getattr(empresa, "id", None))
+            serializer.save(empresa=empresa)
 
     def destroy(self, request, *args, **kwargs):
         proveedor = self.get_object()
@@ -166,6 +202,16 @@ class ProveedorSimpleListView(generics.ListAPIView):
 
 # ── Compras ───────────────────────────────────────────────────
 
+def con_factura(qs):
+    """Anota nombre, total y tamaño del PDF del proveedor sin leer el PDF."""
+    f = FacturaCompra.objects.filter(compra=OuterRef("pk"))
+    return qs.annotate(
+        factura_nombre=Subquery(f.values("nombre")[:1]),
+        factura_total=Subquery(f.values("total")[:1]),
+        factura_kb=Subquery(f.values("size_kb")[:1]),
+    )
+
+
 class CompraListCreateView(generics.ListCreateAPIView):
     serializer_class   = CompraSerializer
     permission_classes = [EsAdminOSupervisor]
@@ -183,7 +229,7 @@ class CompraListCreateView(generics.ListCreateAPIView):
         estado    = self.request.query_params.get("estado")
         if tienda_id: qs = qs.filter(tienda_id=tienda_id)
         if estado:    qs = qs.filter(estado=estado)
-        return qs.order_by("-fecha_orden")
+        return con_factura(qs).order_by("-fecha_orden")
 
     @transaction.atomic
     def perform_create(self, serializer):
@@ -215,24 +261,65 @@ class CompraDetailView(generics.RetrieveAPIView):
     permission_classes = [EsAdminOSupervisor]
 
     def get_queryset(self):
-        if es_superadmin(self.request):
-            return Compra.objects.prefetch_related("detalles__producto", "detalles__distribuciones")
-        return Compra.objects.filter(
-            proveedor__empresa=get_empresa(self.request)
-        ).prefetch_related("detalles__producto", "detalles__distribuciones")
+        qs = Compra.objects.prefetch_related(
+            "detalles__producto", "detalles__distribuciones__tienda")
+        if not es_superadmin(self.request):
+            qs = qs.filter(proveedor__empresa=get_empresa(self.request))
+        return con_factura(qs)
+
+
+def _numero(valor, que):
+    """Decimal finito o ValidationError con [que] en el mensaje."""
+    try:
+        d = Decimal(str(valor).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValidationError({"error": f"{que}: no es un número."})
+    if not d.is_finite():
+        raise ValidationError({"error": f"{que}: no es un número."})
+    return d
+
+
+def _unid(d):
+    """12 → '12', 2.5 → '2,5'."""
+    d = Decimal(d)
+    return str(int(d)) if d == d.to_integral_value() else str(d.normalize()).replace(".", ",")
+
+
+def _nombre_detalle(d):
+    return (d.producto.nombre if d.producto_id else (d.nombre_libre or "Producto")).strip()
 
 
 class RecibirCompraView(APIView):
+    """
+    POST /api/proveedores/compras/<pk>/recibir/
+
+    Recibe lo que llegó de verdad. Puede llegar en varias veces: la orden
+    queda "parcial" mientras falte algo que sí va a llegar.
+
+    lineas: {detalleId: {
+        cantidad:       lo que llegó ahora (por defecto, lo que falta),
+        costo:          el costo de la factura (por defecto, el de la orden),
+        precio_venta, precio_mayoreo,
+        faltante:       "despues" (llega luego) | "no_llega" (la orden se
+                        ajusta a lo que llegó),
+        reparto:        {tiendaId | "bodega": cantidad}; por defecto el de
+                        la orden (si llegó menos, se quita primero de bodega)
+    }}
+    Sin lineas (apps viejas): llega todo lo que falta, con precios y
+    precios_mayoreo {detalleId: valor}.
+
+    De contado se paga lo que llegó ahora, al costo de la factura.
+    """
     permission_classes = [EsAdminOSupervisor]
 
     @transaction.atomic
     def post(self, request, pk):
         try:
+            qs = Compra.objects.select_for_update(of=("self",)).select_related("proveedor", "tienda")
             if es_superadmin(request):
-                compra = Compra.objects.select_for_update().get(pk=pk)
+                compra = qs.get(pk=pk)
             else:
-                compra = Compra.objects.select_for_update().get(
-                    pk=pk, proveedor__empresa=get_empresa(request))
+                compra = qs.get(pk=pk, proveedor__empresa=get_empresa(request))
         except Compra.DoesNotExist:
             return Response(
                 {"error": "Compra no encontrada."}, status=404)
@@ -247,8 +334,8 @@ class RecibirCompraView(APIView):
 
         # Una orden que mezcla empresas no se recibe: dejaría productos de
         # una empresa en el inventario de otra.
-        detalles_compra = list(compra.detalles.select_related("producto")
-                               .prefetch_related("distribuciones__tienda"))
+        detalles_compra = list(compra.detalles.select_related("producto", "categoria")
+                               .prefetch_related("distribuciones__tienda").order_by("id"))
         ajenos = ajenos_a_empresa(
             compra.proveedor.empresa_id,
             tienda=[compra.tienda] + [dist.tienda for d in detalles_compra
@@ -262,156 +349,420 @@ class RecibirCompraView(APIView):
                           "Corrígela antes de recibirla."},
                 status=400)
 
-        # precios:        {str(detalleId): precioVenta}
-        # precios_mayoreo:{str(detalleId): precioMayoreo}
-        precios_venta   = request.data.get('precios', {})
-        precios_mayoreo = request.data.get('precios_mayoreo', {})
-
-        # Superadmin: inferir empresa desde el proveedor de la compra
         empresa = get_empresa(request) or compra.proveedor.empresa
+        empresa_id = compra.proveedor.empresa_id or (empresa.id if empresa else None)
+
+        lineas = request.data.get("lineas")
+        if lineas is not None and not isinstance(lineas, dict):
+            return Response({"error": "lineas debe ser un objeto."}, status=400)
+        if lineas is None:
+            # Apps viejas: llega todo lo que falta.
+            precios_venta   = request.data.get("precios", {}) or {}
+            precios_mayoreo = request.data.get("precios_mayoreo", {}) or {}
+            lineas = {}
+            for d in detalles_compra:
+                k = str(d.id)
+                l = {}
+                if k in precios_venta:
+                    l["precio_venta"] = precios_venta[k]
+                elif d.precio_venta:
+                    l["precio_venta"] = d.precio_venta
+                if k in precios_mayoreo:
+                    l["precio_mayoreo"] = precios_mayoreo[k]
+                lineas[k] = l
+
+        # ── 1. Revisar todo antes de tocar nada ─────────────────
+        tiendas_cache = {}
+
+        def tienda_reparto(clave):
+            clave = str(clave)
+            if clave in tiendas_cache:
+                return tiendas_cache[clave]
+            if clave == "bodega":
+                t = bodega_de(empresa_id, crear=True)
+            elif clave.isdigit():
+                t = Tienda.objects.filter(pk=int(clave)).first()
+            else:
+                t = None
+            if t is None or (empresa_id and t.empresa_id != empresa_id):
+                raise ValidationError({"error": "Una de las tiendas del reparto no es de la empresa."})
+            tiendas_cache[clave] = t
+            return t
+
+        plan = []          # (detalle, cantidad, costo, faltante, {tienda: cant}, venta, mayoreo)
+        for d in detalles_compra:
+            l = lineas.get(str(d.id))
+            nombre = _nombre_detalle(d)
+            pendiente = d.pendiente
+            if l is None:
+                # No vino en esta recepción: sigue pendiente.
+                continue
+            if not isinstance(l, dict):
+                raise ValidationError({"error": f"{nombre}: datos no válidos."})
+            cantidad = _numero(l.get("cantidad", pendiente), f"Cantidad de {nombre}")
+            if cantidad < 0:
+                raise ValidationError({"error": f"{nombre}: la cantidad no puede ser negativa."})
+            costo = _numero(l.get("costo", d.precio_unitario), f"Costo de {nombre}")
+            if costo <= 0:
+                raise ValidationError({"error": f"{nombre}: escribe el costo de la factura."})
+            faltante = l.get("faltante") or "despues"
+            if faltante not in ("despues", "no_llega"):
+                raise ValidationError({"error": f"{nombre}: ¿lo que falta llega después o no?"})
+            venta = l.get("precio_venta")
+            venta = None if venta in (None, "") else _numero(venta, f"Precio de venta de {nombre}")
+            if venta is not None and venta <= 0:
+                raise ValidationError({"error": f"{nombre}: el precio de venta debe ser mayor a cero."})
+            mayoreo = l.get("precio_mayoreo")
+            mayoreo = None if mayoreo in (None, "") else _numero(mayoreo, f"Precio de mayoreo de {nombre}")
+            if mayoreo is not None and mayoreo <= 0:
+                mayoreo = None
+
+            reparto = {}
+            if cantidad > 0:
+                if l.get("reparto"):
+                    if not isinstance(l["reparto"], dict):
+                        raise ValidationError({"error": f"{nombre}: reparto no válido."})
+                    for clave, v in l["reparto"].items():
+                        q = _numero(v, f"Reparto de {nombre}")
+                        if q < 0:
+                            raise ValidationError({"error": f"{nombre}: el reparto no puede ser negativo."})
+                        if q > 0:
+                            t = tienda_reparto(clave)
+                            reparto[t] = reparto.get(t, Decimal(0)) + q
+                else:
+                    reparto = self._reparto_orden(compra, d, cantidad)
+                    if reparto is None:
+                        raise ValidationError({"error": f"Reparte las {_unid(cantidad)} unidades de {nombre}."})
+                repartido = sum(reparto.values(), Decimal(0))
+                if repartido != cantidad:
+                    raise ValidationError({"error":
+                        f"{nombre}: llegaron {_unid(cantidad)} y repartiste {_unid(repartido)}."})
+            plan.append((d, cantidad, costo, faltante, reparto, venta, mayoreo))
+
+        if not any(p[1] > 0 for p in plan) and not any(
+                p[3] == "no_llega" and p[0].pendiente > 0 for p in plan):
+            return Response({"error": "No llegó nada: escribe cuántas unidades llegaron."}, status=400)
+
+        # ── 2. Aplicar ──────────────────────────────────────────
         empleado_obj           = request.user
         productos_actualizados = []
+        valor_ahora            = Decimal(0)
 
-        for detalle in compra.detalles.all():
-            # Crear producto nuevo si es modo libre
-            if not detalle.producto:
-                # Usar código ingresado por el usuario, o generar uno interno
-                codigo = (detalle.codigo_barras_input or '').strip() or generar_codigo_barras_interno()
-                # Precio de venta inicial: el que vino del PDF preview, o el costo
-                pv_inicial = float(detalle.precio_venta) if detalle.precio_venta else float(detalle.precio_unitario)
-                nuevo_producto = Producto.objects.create(
-                    nombre        = detalle.nombre_libre or "Producto sin nombre",
-                    categoria     = detalle.categoria,
-                    precio_compra = detalle.precio_unitario,
-                    precio_venta  = pv_inicial,
-                    codigo_barras = codigo,
-                    empresa       = empresa,
-                    activo        = True,
-                )
-                detalle.producto = nuevo_producto
-                detalle.save()
+        for d, cantidad, costo, faltante, reparto, venta, mayoreo in plan:
+            pendiente = d.pendiente
+            if cantidad > pendiente:
+                # Llegaron más de las pedidas: la orden sube.
+                if d.cantidad_pedida is None:
+                    d.cantidad_pedida = d.cantidad
+                d.cantidad += cantidad - pendiente
+            if costo != d.precio_unitario:
+                if d.precio_orden is None:
+                    d.precio_orden = d.precio_unitario
+                d.precio_unitario = costo
 
-            producto        = detalle.producto
-            detalle_id_str  = str(detalle.id)
-            # El precio_venta del modal tiene prioridad; si no lo hay, usa el del detalle
-            precio_venta_nuevo   = precios_venta.get(detalle_id_str)
-            if precio_venta_nuevo is None and detalle.precio_venta:
-                precio_venta_nuevo = detalle.precio_venta
-            precio_mayoreo_nuevo = precios_mayoreo.get(detalle_id_str)
+            if cantidad > 0:
+                if not d.producto_id:
+                    codigo = (d.codigo_barras_input or '').strip()
+                    # Un código de la serie interna (10000001…) que entre tanto
+                    # ya tomó otro producto se cambia por uno libre: la serie
+                    # interna nunca se repite. Un código de fábrica escrito a
+                    # propósito se respeta (al crear la orden ya se avisó).
+                    if not codigo or (re.fullmatch(r'1\d{7}', codigo) and Producto.objects.filter(
+                            empresa=empresa, codigo_barras=codigo).exists()):
+                        codigo = generar_codigo_barras_interno()
+                    pv_inicial = venta or d.precio_venta or costo
+                    d.producto = Producto.objects.create(
+                        nombre        = d.nombre_libre or "Producto sin nombre",
+                        categoria     = d.categoria,
+                        precio_compra = costo,
+                        precio_venta  = pv_inicial,
+                        codigo_barras = codigo,
+                        empresa       = empresa,
+                        activo        = True,
+                    )
+                producto = d.producto
+                campos = ["precio_compra"]
+                producto.precio_compra = costo
+                if venta is not None:
+                    producto.precio_venta = venta
+                    campos.append("precio_venta")
+                if mayoreo is not None:
+                    producto.precio_mayoreo = mayoreo
+                    campos.append("precio_mayoreo")
+                producto.save(update_fields=campos)
 
-            campos_a_actualizar = ['precio_compra']
-            producto.precio_compra = detalle.precio_unitario  # siempre actualiza costo
-
-            if precio_venta_nuevo is not None:
-                try:
-                    producto.precio_venta = float(precio_venta_nuevo)
-                    campos_a_actualizar.append('precio_venta')
-                except (ValueError, TypeError):
-                    pass
-
-            if precio_mayoreo_nuevo is not None:
-                try:
-                    producto.precio_mayoreo = float(precio_mayoreo_nuevo)
-                    campos_a_actualizar.append('precio_mayoreo')
-                except (ValueError, TypeError):
-                    pass
-
-            producto.save(update_fields=campos_a_actualizar)
-
-            # Actualizar inventario (multi-tienda o single-tienda)
-            distribuciones = list(detalle.distribuciones.all())
-            if distribuciones:
-                # Distribuir stock por tienda según DistribucionDetalle
-                stock_por_tienda = []
-                for dist in distribuciones:
+                # Inventario de cada destino.
+                dists = {dist.tienda_id: dist for dist in d.distribuciones.all()}
+                con_reparto = bool(dists) or any(t.id != compra.tienda_id for t in reparto)
+                texto_reparto = []
+                stock_final = None
+                for tienda in sorted(reparto, key=lambda t: t.id):
+                    q = reparto[tienda]
                     Inventario.objects.get_or_create(
-                        producto=detalle.producto,
-                        tienda=dist.tienda,
+                        producto=producto, tienda=tienda,
                         defaults={"stock_actual": 0, "stock_minimo": 0, "stock_maximo": 0},
                     )
-                    inv = Inventario.objects.select_for_update().get(
-                        producto=detalle.producto, tienda=dist.tienda)
-                    inv.stock_actual += dist.cantidad
-                    inv.save()
-                    dist.cantidad_recibida = dist.cantidad
-                    dist.save()
+                    inv = Inventario.objects.select_for_update().get(producto=producto, tienda=tienda)
+                    inv.stock_actual += q
+                    inv.save(update_fields=["stock_actual"])
+                    stock_final = inv.stock_actual
                     MovimientoInventario.objects.create(
-                        producto        = detalle.producto,
-                        tienda          = dist.tienda,
+                        producto        = producto,
+                        tienda          = tienda,
                         empleado        = empleado_obj,
                         tipo            = "entrada",
-                        cantidad        = dist.cantidad,
+                        cantidad        = q,
                         referencia_tipo = "compra",
                         referencia_id   = compra.id,
-                        observacion     = (f"Recepción {compra.numero_orden} "
-                                          f"→ {dist.tienda.nombre}"),
+                        observacion     = (f"Recepción {compra.numero_orden} → {tienda.nombre}"
+                                           if con_reparto else
+                                           f"Recepción orden {compra.numero_orden}"),
                     )
-                    stock_por_tienda.append(
-                        f"{dist.tienda.nombre}: {float(dist.cantidad)}")
-                productos_actualizados.append({
-                    "producto":          producto.nombre,
-                    "es_nuevo":          detalle.nombre_libre != "",
-                    "codigo_barras":     producto.codigo_barras,
-                    "categoria":         detalle.categoria.nombre
-                                         if detalle.categoria else None,
-                    "cantidad_recibida": float(detalle.cantidad),
-                    "distribucion":      stock_por_tienda,
-                    "precio_venta":  float(producto.precio_venta),
-                    "precio_compra": float(producto.precio_compra),
-                })
-            else:
-                # Modo legacy: todo va a compra.tienda
-                Inventario.objects.get_or_create(
-                    producto=detalle.producto,
-                    tienda=compra.tienda,
-                    defaults={"stock_actual": 0, "stock_minimo": 0, "stock_maximo": 0},
-                )
-                inv = Inventario.objects.select_for_update().get(
-                    producto=detalle.producto, tienda=compra.tienda)
-                inv.stock_actual += detalle.cantidad
-                inv.save()
-                MovimientoInventario.objects.create(
-                    producto        = detalle.producto,
-                    tienda          = compra.tienda,
-                    empleado        = empleado_obj,
-                    tipo            = "entrada",
-                    cantidad        = detalle.cantidad,
-                    referencia_tipo = "compra",
-                    referencia_id   = compra.id,
-                    observacion     = f"Recepción orden {compra.numero_orden}",
-                )
-                productos_actualizados.append({
-                    "producto":          producto.nombre,
-                    "es_nuevo":          detalle.nombre_libre != "",
-                    "codigo_barras":     producto.codigo_barras,
-                    "categoria":         detalle.categoria.nombre
-                                         if detalle.categoria else None,
-                    "cantidad_recibida": float(detalle.cantidad),
-                    "stock_actual":      float(inv.stock_actual),
-                    "precio_venta":  float(producto.precio_venta),
-                    "precio_compra": float(producto.precio_compra),
-                })
+                    if con_reparto:
+                        dist = dists.get(tienda.id)
+                        if dist is None:
+                            dist = DistribucionDetalle.objects.create(
+                                detalle=d, tienda=tienda, cantidad=0)
+                            dists[tienda.id] = dist
+                        dist.cantidad_recibida += q
+                        if dist.cantidad < dist.cantidad_recibida:
+                            dist.cantidad = dist.cantidad_recibida
+                        dist.save(update_fields=["cantidad", "cantidad_recibida"])
+                    texto_reparto.append(f"{tienda.nombre}: {float(q)}")
 
-        compra.estado          = "recibida"
+                fila = {
+                    "producto":          producto.nombre,
+                    "es_nuevo":          d.nombre_libre != "",
+                    "codigo_barras":     producto.codigo_barras,
+                    "categoria":         d.categoria.nombre if d.categoria else None,
+                    "cantidad_recibida": float(cantidad),
+                    "precio_venta":      float(producto.precio_venta),
+                    "precio_compra":     float(producto.precio_compra),
+                }
+                if con_reparto:
+                    fila["distribucion"] = texto_reparto
+                else:
+                    fila["stock_actual"] = float(stock_final)
+                productos_actualizados.append(fila)
+
+            d.cantidad_recibida += cantidad
+            valor_ahora += cantidad * costo
+            if faltante == "no_llega" and d.pendiente > 0:
+                if d.cantidad_pedida is None:
+                    d.cantidad_pedida = d.cantidad
+                d.cantidad = d.cantidad_recibida
+            d.subtotal = d.cantidad * d.precio_unitario
+            d.save()
+
+        todos = list(compra.detalles.all())
+        compra.total = sum((x.subtotal for x in todos), Decimal(0))
+        faltan = [x for x in todos if x.pendiente > 0]
+        compra.estado = "parcial" if faltan else "recibida"
         compra.fecha_recepcion = timezone.now()
-        compra.save()
+        compra.save(update_fields=["total", "estado", "fecha_recepcion"])
 
-        # Gasto contable: solo si es de contado (se pagó al recibir). Una
-        # compra a crédito queda en Por pagar y el gasto se registra cuando
-        # se le paga al proveedor (MarcarPagadaView). Antes se registraba
-        # siempre y se pegaba a la caja abierta, descuadrando el cierre.
-        tienda_gasto = tienda_de_compra(compra)
-        if not compra.a_credito and tienda_gasto and compra.total > 0:
-            registrar_pago_proveedor(request, compra, tienda_gasto, request.data)
-            compra.pagado = True
-            compra.save(update_fields=["pagado"])
+        # De contado se paga lo que llegó ahora. A crédito queda en Por
+        # pagar cuando llegue todo (MarcarPagadaView).
+        if not compra.a_credito:
+            if valor_ahora > 0:
+                tienda_gasto = tienda_de_compra(compra)
+                if tienda_gasto:
+                    registrar_pago_proveedor(request, compra, tienda_gasto, request.data,
+                                             monto=valor_ahora)
+            if compra.estado == "recibida":
+                compra.pagado = True
+                compra.save(update_fields=["pagado"])
 
         tienda_nombre = compra.tienda.nombre if compra.tienda else "Multi-tienda"
         return Response({
-            "detail":    f"Compra {compra.numero_orden} recibida correctamente.",
+            "detail":    (f"Compra {compra.numero_orden} recibida correctamente."
+                          if compra.estado == "recibida" else
+                          f"Llegó una parte de {compra.numero_orden}: "
+                          + ("falta 1 producto." if len(faltan) == 1 else
+                             f"faltan {len(faltan)} productos.")),
+            "estado":    compra.estado,
             "tienda":    tienda_nombre,
+            "valor_recibido": float(valor_ahora),
+            "total":     float(compra.total),
             "productos": productos_actualizados,
         })
+
+    @staticmethod
+    def _reparto_orden(compra, d, cantidad):
+        """El reparto de la orden para [cantidad]. Si llegó menos de lo que
+        falta, se quita primero de la bodega; si llegó más, lo de más va a
+        la primera tienda. None si la orden no dice a dónde va."""
+        dists = [x for x in d.distribuciones.all()]
+        if not dists:
+            if compra.tienda_id is None:
+                return None
+            return {compra.tienda: cantidad}
+        falta = {x.tienda: max(x.cantidad - x.cantidad_recibida, Decimal(0)) for x in dists}
+        sobra = sum(falta.values(), Decimal(0)) - cantidad
+        if sobra > 0:
+            orden = sorted(falta, key=lambda t: (not t.es_bodega, -t.id))
+            for t in orden:
+                quita = min(falta[t], sobra)
+                falta[t] -= quita
+                sobra -= quita
+                if sobra <= 0:
+                    break
+        elif sobra < 0:
+            tiendas = sorted(falta, key=lambda t: (t.es_bodega, t.id))
+            falta[tiendas[0]] += -sobra
+        return {t: q for t, q in falta.items() if q > 0}
+
+
+# ── Factura PDF del proveedor ───────────────────────────────────
+
+MAX_FACTURA_KB = 10 * 1024
+
+
+def _normal(texto):
+    t = unicodedata.normalize("NFKD", str(texto or "")).encode("ascii", "ignore").decode().lower()
+    return " ".join(re.findall(r"[a-z0-9]+", t))
+
+
+def _parecido(a, b):
+    a, b = _normal(a), _normal(b)
+    if not a or not b:
+        return 0.0
+    ta, tb = set(a.split()), set(b.split())
+    comun = len(ta & tb) / max(len(ta | tb), 1)
+    return max(difflib.SequenceMatcher(None, a, b).ratio(), comun)
+
+
+def comparar_factura(compra, productos_pdf):
+    """Empareja las líneas leídas del PDF con los productos de la orden.
+    Devuelve (comparacion, sin_emparejar, total_factura)."""
+    detalles = list(compra.detalles.select_related("producto").order_by("id"))
+    pares = []
+    for i, p in enumerate(productos_pdf):
+        for d in detalles:
+            pares.append((_parecido(p.get("nombre"), _nombre_detalle(d)), i, d))
+    pares.sort(key=lambda x: -x[0])
+    usados_pdf, usados_det, comparacion = set(), set(), []
+    for score, i, d in pares:
+        if score < 0.5 or i in usados_pdf or d.id in usados_det:
+            continue
+        usados_pdf.add(i)
+        usados_det.add(d.id)
+        p = productos_pdf[i]
+        cant = Decimal(str(p.get("cantidad") or 0))
+        costo = Decimal(str(p.get("precio_unitario") or 0))
+        comparacion.append({
+            "detalle_id":     d.id,
+            "producto":       _nombre_detalle(d),
+            "nombre_factura": p.get("nombre"),
+            "cantidad":       float(cant),
+            "costo":          float(costo),
+            "cantidad_orden": float(d.pendiente),
+            "costo_orden":    float(d.precio_unitario),
+            "coincide":       cant == d.pendiente and costo == d.precio_unitario,
+        })
+    sin = [p for i, p in enumerate(productos_pdf) if i not in usados_pdf]
+    total = sum((Decimal(str(p.get("cantidad") or 0)) * Decimal(str(p.get("precio_unitario") or 0))
+                 for p in productos_pdf), Decimal(0))
+    return comparacion, sin, total
+
+
+def _compra_de(request, pk):
+    qs = Compra.objects.select_related("proveedor")
+    if not es_superadmin(request):
+        qs = qs.filter(proveedor__empresa=get_empresa(request))
+    return qs.filter(pk=pk).first()
+
+
+def _leer_factura(contenido):
+    """(productos, leida). Un PDF escaneado o raro no se puede leer: se
+    guarda igual."""
+    try:
+        return _parsear_pdf(contenido), True
+    except Exception:
+        return [], False
+
+
+def _respuesta_factura(compra, f, productos, leida):
+    comparacion, sin, total = comparar_factura(compra, productos)
+    return {
+        "factura":       {"nombre": f.nombre, "size_kb": f.size_kb,
+                          "total": float(f.total) if f.total is not None else None},
+        "leida":         leida and bool(productos),
+        "comparacion":   comparacion,
+        "sin_emparejar": sin,
+        "total_factura": float(total) if productos else None,
+    }
+
+
+class FacturaCompraView(APIView):
+    """
+    /api/proveedores/compras/<pk>/factura/
+      POST   (multipart 'archivo'): guarda el PDF del proveedor con la orden
+             (reemplaza el que había) y lo compara con la orden.
+      GET    → el PDF.
+      DELETE → lo quita.
+    """
+    permission_classes = [EsAdminOSupervisor]
+    parser_classes     = [MultiPartParser, FormParser]
+
+    def post(self, request, pk):
+        compra = _compra_de(request, pk)
+        if compra is None:
+            return Response({"error": "Compra no encontrada."}, status=404)
+        if compra.estado == "cancelada":
+            return Response({"error": "La orden está cancelada."}, status=400)
+        archivo = request.FILES.get("archivo")
+        if not archivo:
+            return Response({"error": "Elige el PDF de la factura."}, status=400)
+        if not archivo.name.lower().endswith(".pdf"):
+            return Response({"error": "La factura debe ser un PDF."}, status=400)
+        if archivo.size > MAX_FACTURA_KB * 1024:
+            return Response({"error": "El PDF pesa más de 10 MB."}, status=400)
+        contenido = archivo.read()
+        if not contenido.startswith(b"%PDF"):
+            return Response({"error": "Ese archivo no es un PDF."}, status=400)
+        productos, leida = _leer_factura(contenido)
+        total = None
+        if productos:
+            total = sum((Decimal(str(p.get("cantidad") or 0)) * Decimal(str(p.get("precio_unitario") or 0))
+                         for p in productos), Decimal(0))
+        f, _ = FacturaCompra.objects.update_or_create(
+            compra=compra,
+            defaults={"nombre": archivo.name[:255], "contenido": contenido,
+                      "size_kb": max(1, round(len(contenido) / 1024)),
+                      "total": total, "empleado": request.user},
+        )
+        return Response(_respuesta_factura(compra, f, productos, leida), status=201)
+
+    def get(self, request, pk):
+        compra = _compra_de(request, pk)
+        f = FacturaCompra.objects.filter(compra=compra).first() if compra else None
+        if f is None:
+            return Response({"error": "Esta orden no tiene factura."}, status=404)
+        r = HttpResponse(bytes(f.contenido), content_type="application/pdf")
+        r["Content-Disposition"] = f'inline; filename="{f.nombre}"'
+        return r
+
+    def delete(self, request, pk):
+        compra = _compra_de(request, pk)
+        if compra is None:
+            return Response({"error": "Compra no encontrada."}, status=404)
+        FacturaCompra.objects.filter(compra=compra).delete()
+        return Response(status=204)
+
+
+class CompararFacturaView(APIView):
+    """GET /api/proveedores/compras/<pk>/factura/comparar/ → la comparación
+    de la factura guardada con lo que falta por recibir."""
+    permission_classes = [EsAdminOSupervisor]
+
+    def get(self, request, pk):
+        compra = _compra_de(request, pk)
+        f = FacturaCompra.objects.filter(compra=compra).first() if compra else None
+        if f is None:
+            return Response({"error": "Esta orden no tiene factura."}, status=404)
+        productos, leida = _leer_factura(bytes(f.contenido))
+        return Response(_respuesta_factura(compra, f, productos, leida))
 
 
 class CancelarCompraView(APIView):
@@ -429,9 +780,10 @@ class CancelarCompraView(APIView):
             return Response(
                 {"error": "Compra no encontrada."}, status=404)
 
-        if compra.estado == "recibida":
+        if compra.estado in ("recibida", "parcial"):
             return Response(
-                {"error": "No se puede cancelar una compra ya recibida."},
+                {"error": "No se puede cancelar una compra que ya llegó"
+                          + (" en parte" if compra.estado == "parcial" else "") + "."},
                 status=400)
 
         compra.estado = "cancelada"
@@ -946,7 +1298,7 @@ class CuentasPagarView(APIView):
         # A crédito pero todavía sin recibir: se verán, sin botón de pagar.
         pendientes = scope_qs(
             request,
-            Compra.objects.filter(a_credito=True, pagado=False, estado="pendiente"),
+            Compra.objects.filter(a_credito=True, pagado=False, estado__in=["pendiente", "parcial"]),
             campo_empresa="proveedor__empresa", tienda_id=tienda_id)
         por_recibir = [{
             "id":                c.id,

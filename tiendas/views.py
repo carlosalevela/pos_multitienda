@@ -7,10 +7,16 @@ from rest_framework.views import APIView
 
 from core.permissions import EsAdmin, EsAdminOSupervisor, es_superadmin, get_empresa, scope_qs
 from empresas.models import Empresa
-from .models import Tienda
+from .models import Tienda, bodega_de
 from .serializers import TiendaSerializer, TiendaSimpleSerializer
 from usuarios.models import Empleado
 from usuarios.serializers import EmpleadoSerializer
+
+def _con_bodega(request):
+    """La bodega central sale en las listas solo si se pide (?con_bodega=1):
+    inventario y compras la usan; caja, ventas y empleados no."""
+    return str(request.query_params.get("con_bodega", "")).lower() in ("1", "true", "si", "sí")
+
 
 class TiendaListCreateView(generics.ListCreateAPIView):
     serializer_class = TiendaSerializer
@@ -27,7 +33,9 @@ class TiendaListCreateView(generics.ListCreateAPIView):
         solo_activas = self.request.query_params.get("activo")
         if solo_activas is not None:
             qs = qs.filter(activo=solo_activas.lower() == "true")
-        return qs.order_by("nombre")
+        if not _con_bodega(self.request):
+            qs = qs.filter(es_bodega=False)
+        return qs.order_by("es_bodega", "nombre")
 
     def perform_create(self, serializer):
         if es_superadmin(self.request):
@@ -96,11 +104,14 @@ class TiendaSimpleListView(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return scope_qs(
+        qs = scope_qs(
             self.request,
             Tienda.objects.filter(activo=True),
             campo_empresa="empresa",
-        ).order_by("nombre")
+        )
+        if not _con_bodega(self.request):
+            qs = qs.filter(es_bodega=False)
+        return qs.order_by("es_bodega", "nombre")
 
 
 class EmpleadosPorTiendaView(APIView):
@@ -146,6 +157,12 @@ class AsignarEmpleadoTiendaView(APIView):
         except Empleado.DoesNotExist:
             return Response({"error": "Empleado no encontrado."}, status=404)
 
+        if tienda.es_bodega:
+            return Response(
+                {"error": "La bodega central no tiene empleados: no vende ni tiene caja."},
+                status=400,
+            )
+
         if empleado.empresa_id != tienda.empresa_id:
             return Response(
                 {"error": "El empleado y la tienda deben pertenecer a la misma empresa."},
@@ -158,3 +175,32 @@ class AsignarEmpleadoTiendaView(APIView):
         return Response({
             "detail": f"{empleado.nombre} asignado a '{tienda.nombre}' correctamente."
         })
+
+
+class BodegaView(APIView):
+    """GET  /api/tiendas/bodega/ → la bodega central de la empresa (null si no hay).
+    POST /api/tiendas/bodega/ → la crea si no existe y la devuelve.
+    Superadmin: ?empresa=<id>."""
+    permission_classes = [EsAdminOSupervisor]
+
+    def _empresa_id(self, request):
+        if es_superadmin(request):
+            eid = request.query_params.get("empresa")
+            if not eid and request.method == "POST":
+                eid = request.data.get("empresa")
+            if not eid or not str(eid).isdigit():
+                raise ValidationError({"empresa": "Elige la empresa."})
+            return int(eid)
+        empresa = get_empresa(request)
+        return empresa.id if empresa else None
+
+    def get(self, request):
+        b = bodega_de(self._empresa_id(request))
+        return Response(TiendaSerializer(b).data if b else None)
+
+    def post(self, request):
+        eid = self._empresa_id(request)
+        if not eid:
+            return Response({"error": "Tu usuario no tiene empresa."}, status=400)
+        b = bodega_de(eid, crear=True)
+        return Response(TiendaSerializer(b).data, status=201)

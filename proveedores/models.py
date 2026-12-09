@@ -26,6 +26,8 @@ class Proveedor(models.Model):
 class Compra(models.Model):
     ESTADO_CHOICES = [
         ("pendiente", "Pendiente"),
+        # Llegó una parte y el resto llega después.
+        ("parcial",   "Recibida en parte"),
         ("recibida",  "Recibida"),
         ("cancelada", "Cancelada"),
     ]
@@ -67,6 +69,16 @@ class DetalleCompra(models.Model):
     precio_venta          = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     codigo_barras_input   = models.CharField(max_length=100, blank=True, default='')
     subtotal              = models.DecimalField(max_digits=12, decimal_places=2)
+    # Lo que ya llegó (puede llegar en varias veces).
+    cantidad_recibida     = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    # Lo que decía la orden antes de corregir al recibir: si el proveedor
+    # cobró otro costo, o si lo que faltaba ya no va a llegar.
+    precio_orden          = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    cantidad_pedida       = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+
+    @property
+    def pendiente(self):
+        return max(self.cantidad - self.cantidad_recibida, 0)
 
     class Meta:
         db_table = "detalle_compras"
@@ -83,3 +95,18 @@ class DistribucionDetalle(models.Model):
     class Meta:
         db_table      = "distribuciones_detalle"
         unique_together = [("detalle", "tienda")]
+
+
+class FacturaCompra(models.Model):
+    """El PDF de la factura del proveedor, guardado con la orden."""
+    compra     = models.OneToOneField(Compra, on_delete=models.CASCADE, related_name="factura")
+    nombre     = models.CharField(max_length=255)
+    contenido  = models.BinaryField()
+    size_kb    = models.IntegerField(default=0)
+    total      = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    empleado   = models.ForeignKey("usuarios.Empleado", on_delete=models.SET_NULL,
+                                   null=True, blank=True)
+    fecha      = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "facturas_compra"

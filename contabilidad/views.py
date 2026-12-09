@@ -1347,7 +1347,7 @@ class ComparativoTiendasView(APIView):
         # Todas las tiendas de la empresa, también las que no vendieron: antes
         # una tienda con gastos y sin ventas no salía y su pérdida se perdía.
         from tiendas.models import Tienda
-        todas = scope_qs(request, Tienda.objects.all(), campo_empresa="empresa")
+        todas = scope_qs(request, Tienda.objects.filter(es_bodega=False), campo_empresa="empresa")
         if tienda_id_f := request.query_params.get("tienda_id"):
             todas = todas.filter(id=tienda_id_f)
         nombres = dict(todas.values_list("id", "nombre"))

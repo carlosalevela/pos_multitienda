@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Proveedor, Compra, DetalleCompra, DistribucionDetalle
+from .models import Proveedor, Compra, DetalleCompra, DistribucionDetalle, FacturaCompra
 from productos.models import Categoria
 from core.permissions import es_superadmin, get_empresa, ajenos_a_empresa
 
@@ -40,6 +40,24 @@ class ProveedorSerializer(serializers.ModelSerializer):
             "n_ordenes", "total_comprado", "deuda", "deuda_vencida",
         ]
         read_only_fields = ["id", "created_at"]
+        extra_kwargs = {
+            "nombre": {"error_messages": {
+                "blank": "Escribe el nombre del proveedor.",
+                "required": "Escribe el nombre del proveedor."}},
+            "email": {"error_messages": {"invalid": "El correo no es válido."}},
+        }
+
+    def validate_nombre(self, v):
+        v = " ".join((v or "").split())
+        if not v:
+            raise serializers.ValidationError("Escribe el nombre del proveedor.")
+        return v
+
+    def validate_nit(self, v):
+        # Sin NIT se guarda vacío (NULL): la base no deja dos proveedores
+        # con el mismo NIT en una empresa, y "" contaba como un NIT más.
+        v = (v or "").strip()
+        return v or None
 
 
 class ProveedorSimpleSerializer(serializers.ModelSerializer):
@@ -53,10 +71,11 @@ class ProveedorSimpleSerializer(serializers.ModelSerializer):
 
 class DistribucionDetalleSerializer(serializers.ModelSerializer):
     tienda_nombre = serializers.CharField(source="tienda.nombre", read_only=True)
+    es_bodega     = serializers.BooleanField(source="tienda.es_bodega", read_only=True)
 
     class Meta:
         model  = DistribucionDetalle
-        fields = ["id", "tienda", "tienda_nombre", "cantidad", "cantidad_recibida"]
+        fields = ["id", "tienda", "tienda_nombre", "es_bodega", "cantidad", "cantidad_recibida"]
         read_only_fields = ["id", "cantidad_recibida"]
         extra_kwargs = {
             "tienda":    {"required": True},
@@ -82,6 +101,14 @@ class DetalleCompraSerializer(serializers.ModelSerializer):
         write_only=True, required=False,
         allow_blank=True, default='')
     distribuciones = DistribucionDetalleSerializer(many=True, required=False, default=list)
+    pendiente      = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    # Los precios que tiene hoy el producto (para sugerir y comparar al recibir).
+    producto_precio_venta   = serializers.DecimalField(
+        source="producto.precio_venta", max_digits=12, decimal_places=2, read_only=True, default=None)
+    producto_precio_mayoreo = serializers.DecimalField(
+        source="producto.precio_mayoreo", max_digits=12, decimal_places=2, read_only=True, default=None)
+    producto_precio_compra  = serializers.DecimalField(
+        source="producto.precio_compra", max_digits=12, decimal_places=2, read_only=True, default=None)
 
     class Meta:
         model  = DetalleCompra
@@ -92,8 +119,10 @@ class DetalleCompraSerializer(serializers.ModelSerializer):
             "cantidad", "precio_unitario", "precio_venta",
             "codigo_barras_input", "subtotal",
             "distribuciones",
+            "cantidad_recibida", "pendiente", "precio_orden", "cantidad_pedida",
+            "producto_precio_venta", "producto_precio_mayoreo", "producto_precio_compra",
         ]
-        read_only_fields = ["id", "subtotal"]
+        read_only_fields = ["id", "subtotal", "cantidad_recibida", "precio_orden", "cantidad_pedida"]
         extra_kwargs = {
             "producto":            {"required": False, "allow_null": True},
             "categoria":           {"required": False, "allow_null": True},
@@ -151,19 +180,22 @@ class CompraSerializer(serializers.ModelSerializer):
     proveedor_nombre = serializers.CharField(
         source="proveedor.nombre", read_only=True)
     tienda_nombre    = serializers.SerializerMethodField()
+    tienda_es_bodega = serializers.SerializerMethodField()
     empleado_nombre  = serializers.SerializerMethodField()
+    factura          = serializers.SerializerMethodField()
 
     class Meta:
         model  = Compra
         fields = [
             "id", "numero_orden",
-            "tienda", "tienda_nombre",
+            "tienda", "tienda_nombre", "tienda_es_bodega",
             "proveedor", "proveedor_nombre",
             "empleado", "empleado_nombre",
             "total", "estado",
             "fecha_orden", "fecha_recepcion",
             "observaciones", "detalles",
             "a_credito", "fecha_vencimiento", "pagado",
+            "factura",
         ]
         read_only_fields = [
             "id", "total", "fecha_orden",
@@ -175,6 +207,26 @@ class CompraSerializer(serializers.ModelSerializer):
 
     def get_tienda_nombre(self, obj):
         return obj.tienda.nombre if obj.tienda else None
+
+    def get_tienda_es_bodega(self, obj):
+        return bool(obj.tienda and obj.tienda.es_bodega)
+
+    def get_factura(self, obj):
+        """{nombre, total, size_kb} del PDF del proveedor, o null. Las vistas
+        lo anotan (con_factura) para no leer el PDF entero."""
+        if hasattr(obj, "factura_nombre"):
+            if not obj.factura_nombre:
+                return None
+            return {"nombre": obj.factura_nombre,
+                    "total": float(obj.factura_total) if obj.factura_total is not None else None,
+                    "size_kb": obj.factura_kb}
+        f = FacturaCompra.objects.filter(compra_id=obj.id).values(
+            "nombre", "total", "size_kb").first()
+        if not f:
+            return None
+        return {"nombre": f["nombre"],
+                "total": float(f["total"]) if f["total"] is not None else None,
+                "size_kb": f["size_kb"]}
 
     def get_empleado_nombre(self, obj):
         if obj.empleado:

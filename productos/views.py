@@ -1078,7 +1078,7 @@ class ExportarInventarioView(APIView):
 
         # ?hojas=averias,danos,ajustes → hojas extra además de Inventario,
         # que siempre va. Sin el parámetro salen todas, como antes.
-        HOJAS_EXTRA = {"averias", "danos", "ajustes"}
+        HOJAS_EXTRA = {"averias", "danos", "ajustes", "llegadas"}
         hojas_param = request.query_params.get("hojas")
         if hojas_param is None:
             hojas = set(HOJAS_EXTRA)
@@ -1100,10 +1100,10 @@ class ExportarInventarioView(APIView):
         if categoria_id:
             qs = qs.filter(producto__categoria_id=categoria_id)
 
-        def _movs(**filtro):
+        def _movs(*q, **filtro):
             """Movimientos de las hojas de historial y ajustes, con los
             mismos filtros de tienda, empresa y categoría."""
-            m = MovimientoInventario.objects.filter(**filtro).select_related(
+            m = MovimientoInventario.objects.filter(*q, **filtro).select_related(
                 "producto", "tienda", "empleado")
             if not es_superadmin(request):
                 m = m.filter(tienda__empresa=get_empresa(request))
@@ -1112,6 +1112,15 @@ class ExportarInventarioView(APIView):
             if categoria_id:
                 m = m.filter(producto__categoria_id=categoria_id)
             return m
+
+        # Lo que llegó: productos nuevos (uno por uno, importados o de la
+        # plantilla), compras recibidas y entradas manuales «Llegó mercancía».
+        # No es un ajuste: es mercancía que entró.
+        LLEGO_MANUAL = Q(referencia_tipo="manual", tipo="entrada", observacion__startswith="Llegó mercancía")
+        LLEGADAS = Q(tipo="entrada", referencia_tipo__in=LLEGADA_REFS) | LLEGO_MANUAL
+
+        def _ajustes_qs():
+            return _movs(referencia_tipo__in=["manual", "transferencia"]).exclude(LLEGO_MANUAL)
 
         # ?conteo=1 → cuántos productos entrarían en el Excel con cada
         # opción, con los mismos filtros. La hoja de exportar del celular
@@ -1137,8 +1146,8 @@ class ExportarInventarioView(APIView):
             # si tienen algo; el Excel toma como máximo 500).
             datos["hojas"] = {
                 "danos":   min(_movs(tipo="dano").count(), 500),
-                "ajustes": min(_movs(referencia_tipo__in=[
-                    "manual", "transferencia"]).count(), 500),
+                "ajustes": min(_ajustes_qs().count(), 500),
+                "llegadas": min(_movs(LLEGADAS).count(), 500),
             }
             return Response(datos)
 
@@ -1546,7 +1555,7 @@ class ExportarInventarioView(APIView):
             ws3.freeze_panes = "A4"
 
         # ── Hoja 4: Ajustes manuales + transferencias ─────────
-        ajustes_qs = _movs(referencia_tipo__in=["manual", "transferencia"])
+        ajustes_qs = _ajustes_qs()
         ajustes = (list(ajustes_qs.order_by("-created_at")[:500])
                    if "ajustes" in hojas else [])
 
@@ -1649,6 +1658,12 @@ class ExportarInventarioView(APIView):
                         c.number_format = fmt
 
             ws4.freeze_panes = "A4"
+
+        # ── Hoja 5: Llegadas de mercancía ─────────────────────
+        llegadas = (list(_movs(LLEGADAS).select_related("producto__categoria").order_by("-created_at")[:500])
+                    if "llegadas" in hojas else [])
+        if llegadas:
+            _hoja_llegadas(wb, llegadas, empresa_nombre, tienda_label, now, border, ac, ar, al, f_normal, f_bold)
 
         if "averias" not in hojas:
             del wb["Averías"]
@@ -1865,7 +1880,7 @@ class PlantillaReorganizarView(APIView):
         return r
 
     def post(self, request):
-        from .plantilla_reorg import PlantillaInvalida, aplicar, leer, resumen
+        from .plantilla_reorg import PlantillaInvalida, aplicar, elegir_unir, leer, resumen
         t = self._tienda(request, request.data.get("tienda_id"))
         archivo = request.FILES.get("archivo")
         if not archivo:
@@ -1876,6 +1891,17 @@ class PlantillaReorganizarView(APIView):
             plan, errores, avisos = leer(archivo, t)
         except PlantillaInvalida as e:
             return Response({"error": str(e)}, status=400)
+        # «unir»: JSON {fila: id} de los nuevos que son uno que ya existe.
+        unir = request.data.get("unir")
+        if unir:
+            import json
+            try:
+                unir = json.loads(unir) if isinstance(unir, str) else unir
+                if not isinstance(unir, dict):
+                    raise ValueError
+            except ValueError:
+                return Response({"error": "No se entendió qué productos unir."}, status=400)
+            errores = errores + elegir_unir(plan, unir, t.empresa_id)
         if str(request.data.get("aplicar", "")) not in ("1", "true"):
             return Response(resumen(plan, errores, avisos))
         if errores:
@@ -1933,3 +1959,91 @@ class RevisarNuevosView(APIView):
                          if p.id != excluir and (precio is None or float(p.precio_venta or 0) == precio)][:20]
             salida.append({"codigo_en_uso": en_uso, "parecidos": parecidos})
         return Response({"items": salida})
+
+
+# Movimientos que son mercancía que llegó (no ajustes).
+LLEGADA_REFS = ["producto_nuevo", "importacion", "compra", "reorganizar_nuevo"]
+
+
+def _hoja_llegadas(wb, movs, empresa_nombre, tienda_label, now, border, ac, ar, al, f_normal, f_bold):
+    """Hoja «Llegadas de mercancía» del Excel de inventario."""
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from proveedores.models import Compra
+
+    VERDE, VERDE_M, VERDE_L = "1E6B4F", "2E9E6E", "DDF3E8"
+    compras = {c.id: c for c in Compra.objects.filter(
+        id__in={m.referencia_id for m in movs if m.referencia_tipo == "compra" and m.referencia_id}
+    ).select_related("proveedor")}
+
+    def como(m):
+        r = m.referencia_tipo
+        if r == "compra":
+            c = compras.get(m.referencia_id)
+            return f"Compra {c.numero_orden}" if c else "Compra"
+        return {"producto_nuevo": "Producto nuevo", "importacion": "Importado de Excel",
+                "reorganizar_nuevo": "Plantilla de inventario"}.get(r, "Entrada manual")
+
+    def proveedor(m):
+        c = compras.get(m.referencia_id) if m.referencia_tipo == "compra" else None
+        return c.proveedor.nombre if c else "—"
+
+    ws = wb.create_sheet(title="Llegadas de mercancía")
+    cols = [("#", 5, "c"), ("Fecha", 18, "c"), ("Producto", 32, "l"), ("Categoría", 18, "l"),
+            ("Tienda", 20, "l"), ("Cómo llegó", 22, "c"), ("Proveedor", 22, "l"), ("Cantidad", 11, "r"),
+            ("Costo c/u", 13, "r"), ("Valor", 15, "r"), ("Empleado", 22, "l"), ("Detalle", 38, "l")]
+    ultima = get_column_letter(len(cols))
+    ws.row_dimensions[1].height = 32
+    ws.merge_cells(f"A1:{ultima}1")
+    c = ws["A1"]
+    c.value = f"LLEGADAS DE MERCANCÍA  —  {empresa_nombre.upper()}"
+    c.font = Font(name="Calibri", bold=True, size=16, color="FFFFFF")
+    c.fill = PatternFill("solid", fgColor=VERDE)
+    c.alignment = ac
+    total_u = sum(float(m.cantidad) for m in movs)
+    total_v = sum(float(m.cantidad) * float(m.producto.precio_compra or 0) for m in movs)
+    ws.merge_cells(f"A2:{ultima}2")
+    c = ws["A2"]
+    c.value = (f"Generado: {now.strftime('%d/%m/%Y %H:%M')}  |  {tienda_label}  |  Últimas {len(movs)} llegadas  |  "
+               f"{total_u:,.0f} unidades  |  ${total_v:,.0f} a costo").replace(",", ".")
+    c.font = Font(name="Calibri", bold=True, size=11, color="FFFFFF")
+    c.fill = PatternFill("solid", fgColor=VERDE_M)
+    c.alignment = ac
+    for i, (n, ancho, _) in enumerate(cols, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = ancho
+        c = ws.cell(row=3, column=i, value=n)
+        c.font = Font(name="Calibri", bold=True, size=10, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor=VERDE)
+        c.alignment = ac
+        c.border = border()
+    f_como = Font(name="Calibri", bold=True, size=10, color="1E8449")
+    for num, m in enumerate(movs, start=1):
+        fila = num + 3
+        fondo = PatternFill("solid", fgColor=VERDE_L) if num % 2 == 0 else None
+        costo = float(m.producto.precio_compra or 0)
+        cant = float(m.cantidad)
+        emp = f"{m.empleado.nombre} {m.empleado.apellido}" if m.empleado else "—"
+        celdas = [
+            (num, "c", f_normal, None),
+            (m.created_at.strftime("%d/%m/%Y %H:%M"), "c", f_normal, None),
+            (m.producto.nombre, "l", f_bold, None),
+            (m.producto.categoria.nombre if m.producto.categoria else "—", "l", f_normal, None),
+            (m.tienda.nombre, "l", f_normal, None),
+            (como(m), "c", f_como, None),
+            (proveedor(m), "l", f_normal, None),
+            (cant, "r", f_como, "#,##0"),
+            (costo, "r", f_normal, '"$"#,##0'),
+            (cant * costo, "r", f_bold, '"$"#,##0'),
+            (emp, "l", f_normal, None),
+            (m.observacion or "—", "l", f_normal, None),
+        ]
+        for col, (v, alin, fuente, fmt) in enumerate(celdas, start=1):
+            c = ws.cell(row=fila, column=col, value=v)
+            c.font = fuente
+            c.border = border()
+            c.alignment = ac if alin == "c" else ar if alin == "r" else al
+            if fondo:
+                c.fill = fondo
+            if fmt:
+                c.number_format = fmt
+    ws.freeze_panes = "A4"

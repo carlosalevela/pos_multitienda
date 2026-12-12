@@ -68,7 +68,10 @@ class DetalleCompra(models.Model):
     precio_unitario       = models.DecimalField(max_digits=12, decimal_places=2)
     precio_venta          = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     codigo_barras_input   = models.CharField(max_length=100, blank=True, default='')
-    subtotal              = models.DecimalField(max_digits=12, decimal_places=2)
+    # El código con el que el proveedor llama a este producto en su factura
+    # (no es nuestro código de barras): va a la libreta al recibir.
+    codigo_proveedor      = models.CharField(max_length=60, blank=True, default='')
+    subtotal             = models.DecimalField(max_digits=12, decimal_places=2)
     # Lo que ya llegó (puede llegar en varias veces).
     cantidad_recibida     = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     # Lo que decía la orden antes de corregir al recibir: si el proveedor
@@ -95,6 +98,28 @@ class DistribucionDetalle(models.Model):
     class Meta:
         db_table      = "distribuciones_detalle"
         unique_together = [("detalle", "tienda")]
+
+
+class CodigoProveedor(models.Model):
+    """La libreta: con qué código llama cada proveedor a cada producto nuestro.
+    Se llena al recibir; en la siguiente factura el producto se reconoce solo."""
+    proveedor  = models.ForeignKey(Proveedor, on_delete=models.CASCADE, related_name="codigos")
+    codigo     = models.CharField(max_length=60)
+    producto   = models.ForeignKey("productos.Producto", on_delete=models.CASCADE,
+                                   related_name="codigos_proveedor")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table        = "codigos_proveedor"
+        unique_together = [("proveedor", "codigo")]
+
+    def __str__(self):
+        return f"{self.proveedor} {self.codigo} → {self.producto_id}"
+
+
+def normalizar_codigo(codigo):
+    """«prv-0117 » → «PRV-0117»: así se guarda y se busca en la libreta."""
+    return " ".join(str(codigo or "").split()).upper()[:60]
 
 
 class FacturaCompra(models.Model):

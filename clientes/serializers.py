@@ -117,13 +117,30 @@ class ClienteSerializer(serializers.ModelSerializer):
 
 class ClienteSimpleSerializer(serializers.ModelSerializer):
     tier_info = serializers.SerializerMethodField()
+    saldos    = serializers.SerializerMethodField()
 
     class Meta:
         model  = Cliente
-        fields = ['id', 'nombre', 'apellido', 'cedula_nit', 'telefono', 'limite_credito', 'tier_info']
+        fields = ['id', 'nombre', 'apellido', 'cedula_nit', 'telefono', 'limite_credito',
+                  'tier_info', 'saldos']
 
     def get_tier_info(self, obj):
         return _tier_info(obj, self.context.get('tier_configs'))
+
+    def get_saldos(self, obj):
+        # Solo si la vista ya los calculó para toda la lista.
+        todos = self.context.get('saldos')
+        d = todos.get(obj.id) if todos else None
+        if not d:
+            return None
+        vence = d['proximo_vencimiento']
+        return {
+            'separados':           float(d['saldo_separados']),
+            'separados_activos':   d['separados_activos'],
+            'proximo_vencimiento': str(vence) if vence else None,
+            'credito':             float(d['saldo_credito']),
+            'total':               float(d['saldo_separados'] + d['saldo_credito']),
+        }
 
 
 # ─── Detalle Separado ────────────────────────────────────────────────────────

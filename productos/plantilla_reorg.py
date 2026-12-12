@@ -73,6 +73,36 @@ def _productos(tienda):
     return list(Producto.objects.filter(empresa_id=tienda.empresa_id, activo=True).select_related("categoria"))
 
 
+def _parecidos_inventario(indice, nombre, cuantos=3):
+    """Productos que podrían ser el mismo que [nombre]. Más estricto que en
+    Compras: «BAMBAS SATIN» y «BAMBAS PANA» son diseños distintos aunque el
+    texto se parezca. Cuenta si uno tiene todas las palabras que dicen qué es
+    el otro (sin importar orden, tildes ni plural) o si es casi igual letra
+    por letra (un error de escritura)."""
+    import difflib
+    from proveedores.barrido import normal, palabras
+    pa = set(palabras(nombre))
+    if not pa:
+        return []
+    ids = set()
+    for w in pa:
+        ids |= indice.por_palabra.get(w, set())
+    out = []
+    for i in ids:
+        p = indice.productos[i]
+        pb = set(palabras(p.nombre))
+        letras = difflib.SequenceMatcher(None, normal(nombre), normal(p.nombre)).ratio()
+        if pb and (pa <= pb or pb <= pa):
+            score = max(letras, len(pa & pb) / len(pa | pb))
+        elif letras >= 0.9:
+            score = letras
+        else:
+            continue
+        out.append((score, p))
+    out.sort(key=lambda x: (-x[0], x[1].nombre))
+    return out[:cuantos]
+
+
 def _stock_tienda(tienda):
     return {i.producto_id: Decimal(i.stock_actual or 0) for i in Inventario.objects.filter(tienda=tienda)}
 
@@ -520,9 +550,8 @@ def leer(archivo, tienda):
     # ── Productos nuevos ──────────────────────────────────
     if H_NUEVOS in wb.sheetnames:
         n = wb[H_NUEVOS]
-        existentes = {}
-        for p in prods.values():
-            existentes.setdefault((_comparable(p.nombre), Decimal(p.precio_venta or 0)), p)
+        from proveedores.barrido import Indice
+        indice = Indice(tienda.empresa_id)
         vistos = Counter()
         for r in range(5, n.max_row + 1):
             v = [n.cell(r, c).value for c in range(1, 9)]
@@ -547,13 +576,36 @@ def leer(archivo, tienda):
             if vistos[(nombre, venta)] == 2:
                 errores.append(f"{nombre} {venta:,.0f} está dos veces en «Productos nuevos»: si son el mismo, "
                                "ponlo en una sola fila con la cantidad total.".replace(",", "."))
-            ya = existentes.get((_comparable(nombre), venta))
-            if ya:
-                avisos.append(f"{nombre}: ya existe un producto con ese nombre y precio (código {ya.codigo_barras}). "
-                              "Si es el mismo, cuéntalo en «Separar por diseño» en vez de crear otro.")
+            # Los que ya existen con otro nombre parecido: la persona elige
+            # en la app si es el mismo (se suma a ese) o es otro (se crea).
+            parecidos = [(sc, p) for sc, p in _parecidos_inventario(indice, nombre)]
             plan["nuevos"].append({"fila": r, "nombre": nombre, "categoria": _texto(v[3]), "costo": costo or Decimal(0),
-                                   "venta": venta, "mayor": mayor, "cantidad": cant or Decimal(0)})
+                                   "venta": venta, "mayor": mayor, "cantidad": cant or Decimal(0),
+                                   "parecidos": parecidos, "unir_a": None})
+    if plan["nuevos"]:
+        plan["_tienda_id"] = tienda.id
+        plan["_existencias"] = {pid: {t: Decimal(str(v)) for t, v in d.items()}
+                                for pid, d in indice.existencias.items()}
     return plan, errores, avisos
+
+
+def elegir_unir(plan, unir, empresa_id):
+    """[unir]: {fila: id del producto} de los nuevos que la persona dijo que
+    son uno que ya existe. Devuelve los errores (vacío si todo bien)."""
+    errores = []
+    por_fila = {x["fila"]: x for x in plan["nuevos"]}
+    for fila, pid in (unir or {}).items():
+        try:
+            x = por_fila[int(fila)]
+        except (KeyError, TypeError, ValueError):
+            errores.append(f"Productos nuevos, fila {fila}: esa fila ya no está en la plantilla. Súbela otra vez.")
+            continue
+        p = Producto.objects.filter(pk=pid, empresa_id=empresa_id, activo=True).select_related("categoria").first()
+        if p is None:
+            errores.append(f"{x['nombre']}: el producto para unir ya no existe.")
+            continue
+        x["unir_a"] = p
+    return errores
 
 
 def _dinero(d):
@@ -587,10 +639,23 @@ def resumen(plan, errores, avisos, creados=None):
             out.append(item)
         return out
 
-    nuevos = [{"nombre": x["nombre"], "categoria": x["categoria"], "costo": _dinero(x["costo"]),
+    def parecido(sc, p, tienda_id):
+        ex = plan.get("_existencias", {}).get(p.id, {})
+        aqui = float(ex.get(tienda_id, 0))
+        return {"id": p.id, "nombre": p.nombre, "codigo": p.codigo_barras or "", "precio": _dinero(p.precio_venta),
+                "categoria": p.categoria.nombre if p.categoria else None, "parecido": round(sc, 2),
+                "en_tienda": aqui, "en_otras": float(sum(ex.values())) - aqui}
+
+    tid = plan.get("_tienda_id")
+    nuevos = [{"fila": x["fila"], "nombre": x["nombre"], "categoria": x["categoria"], "costo": _dinero(x["costo"]),
                "precio": _dinero(x["venta"]), "precio_mayor": _dinero(x["mayor"]) if x["mayor"] else None,
-               "cantidad": float(x["cantidad"]), "codigo": x.get("codigo_final", "")} for x in plan["nuevos"]]
-    codigos_nuevos = sum(1 for x in plan["separar"] for d in x["disenos"] if not d["codigo"]) + len(plan["nuevos"])
+               "cantidad": float(x["cantidad"]), "codigo": x.get("codigo_final", ""),
+               "parecidos": [parecido(sc, p, tid) for sc, p in x.get("parecidos", [])],
+               "unido_a": ({"id": x["unir_a"].id, "nombre": x["unir_a"].nombre, "codigo": x["unir_a"].codigo_barras or "",
+                            "precio": _dinero(x["unir_a"].precio_venta)} if x.get("unir_a") else None)}
+              for x in plan["nuevos"]]
+    codigos_nuevos = (sum(1 for x in plan["separar"] for d in x["disenos"] if not d["codigo"])
+                      + sum(1 for x in plan["nuevos"] if not x.get("unir_a")))
     return {
         "errores": errores,
         "avisos": avisos,
@@ -626,6 +691,21 @@ def _dejar_en(producto, tienda, cantidad, empleado, obs):
     MovimientoInventario.objects.create(
         producto=producto, tienda=tienda, empleado=empleado, tipo="ajuste", cantidad=cantidad,
         referencia_tipo="reorganizar", observacion=obs[:500])
+
+
+def _entrar(producto, tienda, cantidad, empleado, obs):
+    """Mercancía que llegó (hoja «Productos nuevos»): suma al stock y queda
+    como entrada en el kardex, no como ajuste."""
+    if cantidad <= 0:
+        return
+    inv, _ = Inventario.objects.get_or_create(
+        producto=producto, tienda=tienda, defaults={"stock_actual": 0, "stock_minimo": 0, "stock_maximo": 0})
+    inv = Inventario.objects.select_for_update().get(pk=inv.pk)
+    inv.stock_actual = Decimal(inv.stock_actual or 0) + cantidad
+    inv.save(update_fields=["stock_actual"])
+    MovimientoInventario.objects.create(
+        producto=producto, tienda=tienda, empleado=empleado, tipo="entrada", cantidad=cantidad,
+        referencia_tipo="reorganizar_nuevo", observacion=obs[:500])
 
 
 @transaction.atomic
@@ -684,6 +764,17 @@ def aplicar(plan, tienda, empleado):
 
     cats = {_comparable(c.nombre): c for c in Categoria.objects.filter(empresa_id=tienda.empresa_id)}
     for x in plan["nuevos"]:
+        if x.get("unir_a"):
+            # Es uno que ya existe: las unidades se suman a ese en esta tienda,
+            # con su código y su precio de siempre.
+            prod = Producto.objects.select_for_update().get(pk=x["unir_a"].pk)
+            _entrar(prod, tienda, x["cantidad"], empleado,
+                    f"Plantilla: llegó «{x['nombre']}», es el mismo producto")
+            x["codigo_final"] = prod.codigo_barras
+            if x["cantidad"] > 0:
+                etiquetas.append({"id": prod.id, "nombre": prod.nombre, "codigo": prod.codigo_barras,
+                                  "precio": _dinero(prod.precio_venta), "cantidad": float(x["cantidad"])})
+            continue
         cat = None
         if x["categoria"]:
             cat = cats.get(_comparable(x["categoria"]))
@@ -694,7 +785,11 @@ def aplicar(plan, tienda, empleado):
             empresa_id=tienda.empresa_id, categoria=cat, nombre=x["nombre"][:150], precio_compra=x["costo"],
             precio_venta=x["venta"], precio_mayoreo=x["mayor"], codigo_barras=generar_codigo_barras_interno(),
             activo=True)
-        _dejar_en(prod, tienda, x["cantidad"], empleado, "Reorganizar: nuevo (plantilla)")
+        if x["cantidad"] > 0:
+            _entrar(prod, tienda, x["cantidad"], empleado, "Plantilla: producto nuevo")
+        else:
+            Inventario.objects.get_or_create(producto=prod, tienda=tienda,
+                                             defaults={"stock_actual": 0, "stock_minimo": 0, "stock_maximo": 0})
         x["codigo_final"] = prod.codigo_barras
         if x["cantidad"] > 0:
             etiquetas.append({"id": prod.id, "nombre": prod.nombre, "codigo": prod.codigo_barras,

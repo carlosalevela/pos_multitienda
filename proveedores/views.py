@@ -18,10 +18,11 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from core.permissions import EsAdmin, EsAdminOSupervisor, es_superadmin, get_empresa, scope_qs, ajenos_a_empresa
-from .models import Proveedor, Compra, DistribucionDetalle, FacturaCompra
+from .models import Proveedor, Compra, DistribucionDetalle, FacturaCompra, CodigoProveedor, normalizar_codigo
+from .barrido import barrer, destinos_de, mayoreo_de
 from tiendas.models import Tienda, bodega_de
-from .serializers import ProveedorSerializer, ProveedorSimpleSerializer, CompraSerializer
-from productos.models import Inventario, MovimientoInventario, Producto, generar_codigo_barras_interno
+from .serializers import ProveedorSerializer, ProveedorSimpleSerializer, CompraSerializer, _resolver_categoria
+from productos.models import Categoria, Inventario, MovimientoInventario, Producto, generar_codigo_barras_interno
 from caja.models import SesionCaja
 from contabilidad.models import Gasto
 
@@ -227,7 +228,12 @@ class CompraListCreateView(generics.ListCreateAPIView):
 
         tienda_id = self.request.query_params.get("tienda_id")
         estado    = self.request.query_params.get("estado")
-        if tienda_id: qs = qs.filter(tienda_id=tienda_id)
+        if tienda_id:
+            # Las órdenes sin tienda (el reparto se decide al recibir) y las
+            # que repartieron a esta tienda también son de esta tienda.
+            from django.db.models import Q
+            qs = qs.filter(Q(tienda_id=tienda_id) | Q(tienda__isnull=True)
+                           | Q(detalles__distribuciones__tienda_id=tienda_id)).distinct()
         if estado:    qs = qs.filter(estado=estado)
         return con_factura(qs).order_by("-fecha_orden")
 
@@ -304,7 +310,13 @@ class RecibirCompraView(APIView):
                         ajusta a lo que llegó),
         reparto:        {tiendaId | "bodega": cantidad}; por defecto el de
                         la orden (si llegó menos, se quita primero de bodega)
+        unir_a:         id de un producto que ya tienes: es el mismo, se suma
+                        a ese en vez de crear otro,
+        nombre, categoria (id) o categoria_nombre: del producto nuevo,
+        codigo_proveedor: el código de la factura (va a la libreta)
     }}
+    La libreta guarda el código del proveedor de cada línea con su producto:
+    la próxima factura lo reconoce sola.
     Sin lineas (apps viejas): llega todo lo que falta, con precios y
     precios_mayoreo {detalleId: valor}.
 
@@ -416,6 +428,30 @@ class RecibirCompraView(APIView):
             mayoreo = None if mayoreo in (None, "") else _numero(mayoreo, f"Precio de mayoreo de {nombre}")
             if mayoreo is not None and mayoreo <= 0:
                 mayoreo = None
+            if mayoreo is not None and venta is not None and mayoreo > venta:
+                raise ValidationError({"error": f"{nombre}: el precio por mayor no puede ser más alto que el normal."})
+
+            # ¿Es uno que ya tienes? ¿Con qué nombre y categoría queda el nuevo?
+            unir = l.get("unir_a")
+            if unir not in (None, ""):
+                try:
+                    unir = Producto.objects.get(pk=int(unir), empresa_id=empresa_id, activo=True)
+                except (Producto.DoesNotExist, ValueError, TypeError):
+                    raise ValidationError({"error": f"{nombre}: el producto para unir ya no existe."})
+            else:
+                unir = None
+            nombre_nuevo = " ".join(str(l.get("nombre") or "").split())[:150]
+            categoria = None
+            if l.get("categoria") not in (None, ""):
+                cat_id = str(l.get("categoria"))
+                categoria = (Categoria.objects.filter(pk=int(cat_id), empresa_id=empresa_id).first()
+                             if cat_id.isdigit() else None)
+                if categoria is None:
+                    raise ValidationError({"error": f"{nombre}: esa categoría no es de la empresa."})
+            elif str(l.get("categoria_nombre") or "").strip():
+                categoria = l["categoria_nombre"]          # se crea al aplicar
+            codigo_prov = normalizar_codigo(l.get("codigo_proveedor") or d.codigo_proveedor)
+            extra = {"unir": unir, "nombre": nombre_nuevo, "categoria": categoria, "codigo": codigo_prov}
 
             reparto = {}
             if cantidad > 0:
@@ -437,7 +473,7 @@ class RecibirCompraView(APIView):
                 if repartido != cantidad:
                     raise ValidationError({"error":
                         f"{nombre}: llegaron {_unid(cantidad)} y repartiste {_unid(repartido)}."})
-            plan.append((d, cantidad, costo, faltante, reparto, venta, mayoreo))
+            plan.append((d, cantidad, costo, faltante, reparto, venta, mayoreo, extra))
 
         if not any(p[1] > 0 for p in plan) and not any(
                 p[3] == "no_llega" and p[0].pendiente > 0 for p in plan):
@@ -448,8 +484,19 @@ class RecibirCompraView(APIView):
         productos_actualizados = []
         valor_ahora            = Decimal(0)
 
-        for d, cantidad, costo, faltante, reparto, venta, mayoreo in plan:
+        for d, cantidad, costo, faltante, reparto, venta, mayoreo, extra in plan:
             pendiente = d.pendiente
+            creado = False
+            if extra["unir"] is not None:
+                d.producto = extra["unir"]
+            elif not d.producto_id:
+                if extra["nombre"]:
+                    d.nombre_libre = extra["nombre"]
+                cat = extra["categoria"]
+                if isinstance(cat, str):
+                    cat = _resolver_categoria(cat, empresa)
+                if cat is not None:
+                    d.categoria = cat
             if cantidad > pendiente:
                 # Llegaron más de las pedidas: la orden sube.
                 if d.cantidad_pedida is None:
@@ -471,6 +518,7 @@ class RecibirCompraView(APIView):
                             empresa=empresa, codigo_barras=codigo).exists()):
                         codigo = generar_codigo_barras_interno()
                     pv_inicial = venta or d.precio_venta or costo
+                    creado = True
                     d.producto = Producto.objects.create(
                         nombre        = d.nombre_libre or "Producto sin nombre",
                         categoria     = d.categoria,
@@ -532,7 +580,9 @@ class RecibirCompraView(APIView):
 
                 fila = {
                     "producto":          producto.nombre,
-                    "es_nuevo":          d.nombre_libre != "",
+                    "id":                producto.id,
+                    "detalle_id":        d.id,
+                    "es_nuevo":          creado,
                     "codigo_barras":     producto.codigo_barras,
                     "categoria":         d.categoria.nombre if d.categoria else None,
                     "cantidad_recibida": float(cantidad),
@@ -544,6 +594,14 @@ class RecibirCompraView(APIView):
                 else:
                     fila["stock_actual"] = float(stock_final)
                 productos_actualizados.append(fila)
+
+            # La libreta: este código de este proveedor es este producto.
+            if extra["codigo"]:
+                d.codigo_proveedor = extra["codigo"]
+                if d.producto_id:
+                    CodigoProveedor.objects.update_or_create(
+                        proveedor=compra.proveedor, codigo=extra["codigo"],
+                        defaults={"producto": d.producto})
 
             d.cantidad_recibida += cantidad
             valor_ahora += cantidad * costo
@@ -611,6 +669,59 @@ class RecibirCompraView(APIView):
             tiendas = sorted(falta, key=lambda t: (t.es_bodega, t.id))
             falta[tiendas[0]] += -sobra
         return {t: q for t, q in falta.items() if q > 0}
+
+
+class RevisarCompraView(APIView):
+    """
+    GET /api/proveedores/compras/<pk>/revisar/
+
+    Todo lo que necesita la pantalla de recibir, sin cambiar nada:
+      lineas:     cada producto que falta por llegar, con el barrido
+                  (tienes / parecido / nuevo), sus precios de hoy, lo que hay
+                  en cada tienda y la categoría sugerida.
+      destinos:   tiendas activas y la bodega central.
+      mayoreo:    {activo, desde}: si se pide el precio por mayor.
+      categorias: las de la empresa.
+    """
+    permission_classes = [EsAdminOSupervisor]
+
+    def get(self, request, pk):
+        compra = _compra_de(request, pk)
+        if compra is None:
+            return Response({"error": "Compra no encontrada."}, status=404)
+        if compra.estado in ("recibida", "cancelada"):
+            return Response({"error": "Esta orden ya no se puede recibir."}, status=400)
+        empresa = compra.proveedor.empresa or get_empresa(request)
+        detalles = [d for d in compra.detalles.select_related("producto").order_by("id") if d.pendiente > 0]
+        barrido = barrer([{"nombre": _nombre_detalle(d), "codigo": d.codigo_proveedor,
+                           "producto_id": d.producto_id} for d in detalles],
+                         empresa, compra.proveedor_id)
+        lineas = []
+        for d, b in zip(detalles, barrido):
+            lineas.append({
+                "detalle_id": d.id,
+                "nombre": _nombre_detalle(d),
+                "codigo_proveedor": d.codigo_proveedor or b["codigo"],
+                "pedidas": float(d.cantidad),
+                "recibidas": float(d.cantidad_recibida),
+                "pendiente": float(d.pendiente),
+                "costo": float(d.precio_unitario),
+                "categoria_id": d.categoria_id,
+                **b,
+            })
+        empresa_id = empresa.id if empresa else None
+        return Response({
+            "id": compra.id,
+            "numero_orden": compra.numero_orden,
+            "proveedor": {"id": compra.proveedor_id, "nombre": compra.proveedor.nombre},
+            "a_credito": compra.a_credito,
+            "fecha_vencimiento": compra.fecha_vencimiento.isoformat() if compra.fecha_vencimiento else None,
+            "lineas": lineas,
+            "destinos": destinos_de(empresa_id),
+            "mayoreo": mayoreo_de(empresa),
+            "categorias": list(Categoria.objects.filter(empresa_id=empresa_id)
+                               .order_by("nombre").values("id", "nombre")),
+        })
 
 
 # ── Factura PDF del proveedor ───────────────────────────────────
@@ -832,8 +943,27 @@ class ParsearFacturaView(APIView):
                 {"error": f"No se pudo leer el PDF: {e}"},
                 status=422)
 
+        # Con el proveedor: cuáles ya tienes (por su libreta) y cuáles se
+        # revisan al recibir. No cambia nada: solo marca.
+        prov = None
+        pid = str(request.data.get('proveedor') or request.query_params.get('proveedor') or '')
+        if pid.isdigit():
+            prov = Proveedor.objects.filter(pk=int(pid)).first()
+            if prov and not es_superadmin(request) and prov.empresa_id != getattr(get_empresa(request), 'id', None):
+                prov = None
+        if prov is not None and productos:
+            for p, b in zip(productos, barrer(productos, prov.empresa, prov.id)):
+                p['estado'] = b['estado']
+                p['producto'] = b['producto']
+        resumen_lectura = {
+            "lineas": len(productos),
+            "unidades": sum(p['cantidad'] for p in productos),
+            "total": round(sum(p['cantidad'] * p['precio_unitario'] for p in productos), 2),
+            "repetidas": sum(p['repetido'] - 1 for p in productos),
+        }
+
         debug = request.query_params.get('debug') == '1'
-        resp = {"productos": productos}
+        resp = {"productos": productos, "resumen": resumen_lectura}
         if debug:
             resp['_debug'] = _debug_pdf(contenido)
         return Response(resp)
@@ -894,15 +1024,25 @@ def _parsear_pdf(contenido: bytes) -> list[dict]:
 
             productos.extend(productos_pagina)
 
-    # Deduplica por (nombre + precio) — permite mismo nombre con precios distintos
-    vistos = set()
+    return juntar_repetidas(productos)
+
+
+def juntar_repetidas(productos):
+    """La misma línea dos veces (mismo código, nombre y costo) se suma: antes
+    se borraba la segunda y se perdían esas unidades. «repetido» dice
+    cuántas líneas se juntaron, para avisarlo en pantalla."""
+    por_clave = {}
     result = []
     for p in productos:
-        key = (p['nombre'].lower().strip(), round(p['precio_unitario'], 2))
-        if key not in vistos:
-            vistos.add(key)
+        key = (p.get('codigo', ''), p['nombre'].lower().strip(), round(p['precio_unitario'], 2))
+        ya = por_clave.get(key)
+        if ya is None:
+            p['repetido'] = 1
+            por_clave[key] = p
             result.append(p)
-
+        else:
+            ya['cantidad'] += p['cantidad']
+            ya['repetido'] += 1
     return result
 
 
@@ -958,6 +1098,14 @@ _RE_CODIGO_REF = re.compile(
     r'|^[A-Z]{2,}\d{3,}$',              # ABC1234
     re.IGNORECASE,
 )
+
+# Código de solo números (referencia interna del proveedor o EAN de 8 a 14):
+# solo cuenta como código si va antes del nombre.
+_RE_CODIGO_NUM = re.compile(r'\d{5,14}')
+
+# Una medida pegada al número es parte del nombre («TERMO 500ML»), no la
+# cantidad; las unidades de conteo («2und.») sí son cantidad.
+_RE_MEDIDA = re.compile(r'\d+(?:[.,]\d+)?(?:ml|cc|gr?|kg|mg|cm|mm|mts?|lts?|oz)', re.IGNORECASE)
 
 # Sufijos de unidad y moneda a eliminar antes de parsear números
 _RE_STRIP_PREFIJO  = re.compile(
@@ -1160,12 +1308,14 @@ def _fila_a_producto(fila: list) -> dict | None:
     else:
         descripcion = None
 
-    # Combinar descripción + código para nombres únicos
-    # "PULSERA F (CRE-2589189)" resuelve el caso de múltiples ítems con mismo nombre
-    codigo_ref = codigos[0] if codigos else ''
-    if descripcion and codigo_ref:
-        nombre = f"{descripcion} ({codigo_ref})"
-    elif descripcion:
+    # El código del proveedor va aparte (para la libreta), no pegado al
+    # nombre. Puede ser «CRE-2589189» o solo números (102345, un EAN):
+    # una celda de 5 a 14 dígitos antes de la descripción es el código, no
+    # una cantidad ni un precio.
+    pos_desc = celdas.index(descripcion) if descripcion in celdas else len(celdas)
+    codigo_num = [i for i, c in enumerate(celdas[:pos_desc]) if _RE_CODIGO_NUM.fullmatch(c)]
+    codigo_ref = codigos[0] if codigos else (celdas[codigo_num[0]] if codigo_num else '')
+    if descripcion:
         nombre = descripcion
     elif codigo_ref:
         nombre = codigo_ref
@@ -1175,8 +1325,9 @@ def _fila_a_producto(fila: list) -> dict | None:
     if nombre.lower().strip() in _SKIP_HEADERS:
         return None
 
-    # Extraer todos los valores numéricos de la fila
-    numeros = [n for c in celdas if (n := _limpiar_numero(c)) is not None and n > 0]
+    # Extraer todos los valores numéricos de la fila (sin la celda del código)
+    numeros = [n for i, c in enumerate(celdas)
+               if i not in codigo_num and (n := _limpiar_numero(c)) is not None and n > 0]
 
     match = _match_cant_precio(numeros)
     if match is None:
@@ -1190,6 +1341,7 @@ def _fila_a_producto(fila: list) -> dict | None:
 
     return {
         'nombre':          nombre,
+        'codigo':          normalizar_codigo(codigo_ref),
         'cantidad':        cantidad,
         'precio_unitario': precio_unitario,
     }
@@ -1216,13 +1368,23 @@ def _linea_texto_a_producto(linea: str) -> dict | None:
         inicio += 1
     tokens = tokens[inicio:]
 
+    # El código del proveedor antes del nombre: «PRV-0117 DIADEMA…»,
+    # «102345 BALACA…» o un EAN. Antes, un código de solo números hacía
+    # que la línea se perdiera entera.
+    codigo = ''
+    if tokens and (_RE_CODIGO_REF.match(tokens[0]) or _RE_CODIGO_NUM.fullmatch(tokens[0])):
+        codigo, tokens = tokens[0], tokens[1:]
+
     # Acumula tokens de texto al inicio hasta encontrar el primer número
     nombre_tokens = []
     resto_tokens  = []
     en_nombre     = True
 
     for tok in tokens:
-        if en_nombre and _limpiar_numero(tok) is None:
+        if en_nombre and (_limpiar_numero(tok) is None or _RE_MEDIDA.fullmatch(tok)):
+            if not codigo and _RE_CODIGO_REF.match(tok):
+                codigo = tok          # «DIADEMA PRV-0117 48 …»: el código no es nombre
+                continue
             nombre_tokens.append(tok)
         else:
             en_nombre = False
@@ -1248,6 +1410,7 @@ def _linea_texto_a_producto(linea: str) -> dict | None:
     cantidad, precio_unitario = match
     return {
         'nombre':          nombre,
+        'codigo':          normalizar_codigo(codigo),
         'cantidad':        cantidad,
         'precio_unitario': precio_unitario,
     }
@@ -1277,9 +1440,18 @@ class CuentasPagarView(APIView):
         hoy = tz.now().date()
         compras = []
         total_deuda = 0.0
+        qs = qs.prefetch_related("detalles__distribuciones__tienda")
         for c in qs.select_related("proveedor", "tienda").order_by("fecha_vencimiento"):
             dias_vencido = (hoy - c.fecha_vencimiento).days if c.fecha_vencimiento else None
             vencida = dias_vencido is not None and dias_vencido > 0
+            # A dónde fue lo que llegó (tiendas y bodega), para la lista compacta.
+            va_para = []
+            for d in c.detalles.all():
+                for dist in d.distribuciones.all():
+                    if dist.cantidad_recibida > 0 and dist.tienda.nombre not in va_para:
+                        va_para.append(dist.tienda.nombre)
+            if not va_para and c.tienda:
+                va_para = [c.tienda.nombre]
             compras.append({
                 "id":               c.id,
                 "numero_orden":     c.numero_orden,
@@ -1289,6 +1461,8 @@ class CuentasPagarView(APIView):
                 "tienda_nombre":    c.tienda.nombre if c.tienda else "Multi-tienda",
                 "total":            float(c.total),
                 "fecha_orden":      c.fecha_orden.date().isoformat(),
+                "fecha_recepcion":  c.fecha_recepcion.date().isoformat() if c.fecha_recepcion else None,
+                "va_para":          va_para,
                 "fecha_vencimiento": c.fecha_vencimiento.isoformat() if c.fecha_vencimiento else None,
                 "dias_vencido":     dias_vencido,
                 "vencida":          vencida,

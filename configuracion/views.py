@@ -259,19 +259,19 @@ class AppVersionView(APIView):
     permission_classes = [AllowAny]
 
     # Actualiza estos valores al publicar una nueva versión
-    LATEST_VERSION = "1.6.5"
-    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.5/POS_Multitienda_Setup.exe"
-    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.5/app-release.apk"
+    LATEST_VERSION = "1.6.6"
+    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.6/POS_Multitienda_Setup.exe"
+    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.6/app-release.apk"
     # Qué trae (se muestra en la ventana de actualizar). Cortas, para el cajero.
     NOTAS = [
-        "Vender nuevo: Vender → Cobrar → Venta lista, más grande y claro.",
-        "Por mayor a mano con el botón MAYOR (solo en tiendas con mayoreo).",
-        "Cobrar: escribe lo que recibe y ve el cambio; transferencia con su cuenta.",
-        "La sesión dura todo el día: ya no pide volver a entrar.",
-        "Cierre de caja: el recibo sale siempre, con «Reintentar» si falla.",
-        "Con internet lento la venta ya no se registra dos veces.",
-        "Recibir mercancía nuevo: factura PDF, % de ganancia y bodega central.",
-        "Productos con código propio e inventario Reorganizar con Excel.",
+        "Celular: entra con tu huella (Android), sin escribir la contraseña.",
+        "Cliente en el POS: búscalo por nombre, cédula o celular, sin tildes.",
+        "Cliente nuevo en la misma ventana, con aviso si el celular ya existe.",
+        "Nuevo separado en una ventana ancha, con calendario verde.",
+        "Recibo del separado: copia del cliente y del comercio con firma.",
+        "Devolución o cambio en el computador: una ventana clara en 2 columnas.",
+        "Vaciar carrito con «Dejar en espera» para atender a otro cliente.",
+        "Compras: nueva orden, cuentas por pagar y recibir en 5 pasos.",
     ]
     # True solo para arreglos que no pueden esperar: la app pide actualizar
     # al terminar la venta o el cierre en curso, y no deja seguir sin hacerlo.

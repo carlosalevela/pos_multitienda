@@ -173,11 +173,43 @@ class ClienteSimpleListView(generics.ListAPIView):
             Cliente.objects.filter(activo=True),
             campo_empresa="empresa",
         )
-        q = self.request.query_params.get("q")
-        if q:
-            qs = qs.filter(
-                Q(nombre__icontains=q) | Q(cedula_nit__icontains=q))
-        return qs.order_by("nombre")
+        q = (self.request.query_params.get("q") or "").strip()
+        if not q:
+            # Sin búsqueda: los últimos clientes atendidos (venta o
+            # separado), para elegir sin escribir.
+            from django.db.models import Max
+            from django.db.models.functions import Coalesce, Greatest
+            return (qs.annotate(
+                        ult_venta=Max("venta__created_at"),
+                        ult_sep=Max("separado__created_at"))
+                    .annotate(ultimo=Greatest(
+                        Coalesce("ult_venta", "ult_sep", "created_at"),
+                        Coalesce("ult_sep", "ult_venta", "created_at"),
+                        "created_at"))
+                    .order_by("-ultimo", "nombre")[:8])
+        # Sin distinguir tildes: «maria» encuentra a «María».
+        from django.db.models import F, Func, Value
+        con, sin = "áéíóúüñÁÉÍÓÚÜÑ", "aeiouunAEIOUUN"
+        def plano(campo):
+            return Func(F(campo), Value(con), Value(sin), function="TRANSLATE")
+        qs = qs.annotate(nombre_plano=plano("nombre"), apellido_plano=plano("apellido"))
+        filtro = Q()
+        for palabra in q.split():
+            palabra = palabra.translate(str.maketrans(con, sin))
+            filtro &= (Q(nombre_plano__icontains=palabra) | Q(apellido_plano__icontains=palabra)
+                       | Q(cedula_nit__icontains=palabra))
+        digitos = "".join(ch for ch in q if ch.isdigit())
+        if len(digitos) >= 4:
+            filtro |= Q(telefono__icontains=digitos) | Q(cedula_nit__icontains=digitos)
+        return qs.filter(filtro).order_by("nombre")[:30]
+
+    def list(self, request, *args, **kwargs):
+        # Junto a cada cliente: separados abiertos y lo que debe, para
+        # verlo antes de venderle.
+        clientes = list(self.get_queryset())
+        contexto = self.get_serializer_context()
+        contexto['saldos'] = saldos_de_clientes([c.id for c in clientes])
+        return Response(self.get_serializer_class()(clientes, many=True, context=contexto).data)
 
     def get_serializer_context(self):
         context = super().get_serializer_context()

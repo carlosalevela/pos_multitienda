@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Proveedor, Compra, DetalleCompra, DistribucionDetalle, FacturaCompra
+from .models import Proveedor, Compra, DetalleCompra, DistribucionDetalle, FacturaCompra, normalizar_codigo
 from productos.models import Categoria
 from core.permissions import es_superadmin, get_empresa, ajenos_a_empresa
 
@@ -117,7 +117,7 @@ class DetalleCompraSerializer(serializers.ModelSerializer):
             "nombre_libre", "categoria", "categoria_nombre",
             "categoria_nombre_input",
             "cantidad", "precio_unitario", "precio_venta",
-            "codigo_barras_input", "subtotal",
+            "codigo_barras_input", "codigo_proveedor", "subtotal",
             "distribuciones",
             "cantidad_recibida", "pendiente", "precio_orden", "cantidad_pedida",
             "producto_precio_venta", "producto_precio_mayoreo", "producto_precio_compra",
@@ -128,7 +128,11 @@ class DetalleCompraSerializer(serializers.ModelSerializer):
             "categoria":           {"required": False, "allow_null": True},
             "precio_venta":        {"required": False, "allow_null": True},
             "codigo_barras_input": {"required": False, "allow_blank": True},
+            "codigo_proveedor":    {"required": False, "allow_blank": True},
         }
+
+    def validate_codigo_proveedor(self, v):
+        return normalizar_codigo(v)
 
     def get_producto_nombre(self, obj):
         if obj.producto:
@@ -267,12 +271,8 @@ class CompraSerializer(serializers.ModelSerializer):
                     {"fecha_vencimiento": "La fecha para pagar no puede ser pasada."})
         else:
             attrs["fecha_vencimiento"] = None
-        if tienda is None and detalles:
-            for d in detalles:
-                if not d.get("distribuciones"):
-                    raise serializers.ValidationError(
-                        "En pedidos multi-tienda, todos los productos deben "
-                        "especificar la distribución por tienda.")
+        # Sin tienda y sin reparto también vale: a dónde va cada cosa (tiendas
+        # o bodega) se decide al recibir.
 
         # Todo de la empresa del proveedor, también para el superadmin.
         proveedor = attrs.get("proveedor") or getattr(self.instance, "proveedor", None)

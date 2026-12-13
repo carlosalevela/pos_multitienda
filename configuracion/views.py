@@ -259,9 +259,9 @@ class AppVersionView(APIView):
     permission_classes = [AllowAny]
 
     # Actualiza estos valores al publicar una nueva versión
-    LATEST_VERSION = "1.6.6"
-    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.6/POS_Multitienda_Setup.exe"
-    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.6/app-release.apk"
+    LATEST_VERSION = "1.6.7"
+    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.7/POS_Multitienda_Setup.exe"
+    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.7/app-release.apk"
     # Qué trae (se muestra en la ventana de actualizar). Cortas, para el cajero.
     NOTAS = [
         "Celular: entra con tu huella (Android), sin escribir la contraseña.",

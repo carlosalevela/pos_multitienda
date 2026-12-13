@@ -51,3 +51,47 @@ class ClientesSimplePosTests(TestCase):
         self.assertEqual(s["separados_activos"], 1)
         self.assertEqual(s["separados"], 62000.0)
         self.assertEqual(s["credito"], 0.0)
+
+
+class CrearClienteSinCedulaTests(TestCase):
+    """La cédula es opcional al crear cliente (DRF la volvía obligatoria)."""
+
+    def setUp(self):
+        self.empresa = Empresa.objects.create(nombre="Empresa Uno", nit="900")
+        self.tienda = Tienda.objects.create(empresa=self.empresa, nombre="Tienda Centro")
+        cajero = Empleado.objects.create_user(
+            email="caja@prueba.co", password="x", nombre="Caja", apellido="Prueba",
+            cedula="1", rol="cajero", empresa=self.empresa, tienda=self.tienda)
+        self.api = APIClient()
+        self.api.force_authenticate(cajero)
+
+    def crear(self, **extra):
+        datos = {"nombre": "Ana", "apellido": "", "telefono": "3000000001",
+                 "email": "", "direccion": "", "activo": True, "tienda": self.tienda.id}
+        datos.update(extra)
+        return self.api.post("/api/clientes/", datos, format="json")
+
+    def test_sin_cedula_vacia_o_nula_se_crea_varias_veces(self):
+        for i, extra in enumerate([{}, {"cedula_nit": ""}, {"cedula_nit": None}, {"cedula_nit": "  "}]):
+            r = self.crear(telefono=f"300000000{i}", **extra)
+            self.assertEqual(r.status_code, 201, r.content)
+            self.assertIsNone(r.json()["cedula_nit"])
+        self.assertEqual(Cliente.objects.filter(cedula_nit__isnull=True).count(), 4)
+
+    def test_cedula_repetida_sigue_avisando(self):
+        self.assertEqual(self.crear(cedula_nit="1085").status_code, 201)
+        r = self.crear(cedula_nit="1085", telefono="3000000009")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("cédula", r.json()["cedula_nit"][0])
+
+    def test_editar_sin_tocar_la_cedula(self):
+        c = Cliente.objects.create(empresa=self.empresa, nombre="Luz", cedula_nit="77")
+        admin = Empleado.objects.create_user(
+            email="admin@prueba.co", password="x", nombre="Ad", apellido="Min",
+            cedula="2", rol="admin", empresa=self.empresa, tienda=self.tienda)
+        self.api.force_authenticate(admin)
+        r = self.api.patch(f"/api/clientes/{c.id}/", {"telefono": "3001112233"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        c.refresh_from_db()
+        self.assertEqual(c.cedula_nit, "77")
+

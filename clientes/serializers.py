@@ -68,6 +68,12 @@ class ClienteSerializer(serializers.ModelSerializer):
             'saldos',
         ]
         read_only_fields = ['id', 'empresa', 'total_acumulado', 'created_at']
+        # DRF 3.15 vuelve obligatoria la cédula por la regla «cédula única por
+        # empresa». Es opcional: la unicidad la revisa validate_cedula_nit.
+        validators = []
+        extra_kwargs = {
+            'cedula_nit': {'required': False, 'allow_null': True, 'allow_blank': True},
+        }
 
     def get_tier_info(self, obj):
         return _tier_info(obj, self.context.get('tier_configs'))
@@ -102,8 +108,9 @@ class ClienteSerializer(serializers.ModelSerializer):
         return limpio
 
     def validate_cedula_nit(self, value):
+        value = (value or '').strip()
         if not value:
-            return value
+            return None   # vacía = sin cédula ("" chocaría con la regla de única)
         request = self.context.get('request')
         empresa = get_empresa(request)
         qs = Cliente.objects.filter(empresa=empresa, cedula_nit=value)

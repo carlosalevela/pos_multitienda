@@ -129,7 +129,7 @@ REST_FRAMEWORK = {
 CORS_ALLOW_ALL_ORIGINS = config('CORS_ALLOW_ALL_ORIGINS', default=False, cast=bool)
 
 SIMPLE_JWT = {
-    "ACCESS_TOKEN_LIFETIME":  timedelta(hours=8),   # Dura 1 turno de trabajo
+    "ACCESS_TOKEN_LIFETIME":  timedelta(hours=16),  # Todo el día (9 a. m. a 8 p. m. y más); luego la app renueva sola
     "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
     "ROTATE_REFRESH_TOKENS":  True,
     "BLACKLIST_AFTER_ROTATION": True,

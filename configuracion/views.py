@@ -259,11 +259,14 @@ class AppVersionView(APIView):
     permission_classes = [AllowAny]
 
     # Actualiza estos valores al publicar una nueva versión
-    LATEST_VERSION = "1.6.9"
-    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.9/POS_Multitienda_Setup.exe"
-    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.9/app-release.apk"
+    LATEST_VERSION = "1.6.10"
+    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.10/POS_Multitienda_Setup.exe"
+    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.10/app-release.apk"
     # Qué trae (se muestra en la ventana de actualizar). Cortas, para el cajero.
     NOTAS = [
+        "La sesión ya no se cae a las 8 horas («token not valid»): se renueva sola.",
+        "Al cerrar caja: una ventana muestra si se mandó el recibo a la impresora y si se envió el WhatsApp, con «Reintentar», y te propone cerrar sesión.",
+        "Reportes: los días cerrados ya muestran bien lo que contaron y la nota de la cajera.",
         "Reportes en el computador: todo el día en una lista (ventas, abonos, bonos, cambios y gastos).",
         "Toca una venta, abono o cambio para ver el detalle, reimprimir o enviarlo por WhatsApp.",
         "Otra fecha: calendario con lo vendido cada día y los días que no cuadraron.",

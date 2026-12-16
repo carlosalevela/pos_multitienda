@@ -8,6 +8,17 @@ from django.utils import timezone
 from .models import Gasto, clave_categoria, nombre_categoria
 
 
+def _hay_cuentas(tienda, metodo):
+    """¿La tienda tiene cuentas activas para ese método? (tarjeta → datáfonos)."""
+    from django.db.models import Q
+    from configuracion.models import CuentaBancaria
+    qs = CuentaBancaria.objects.filter(
+        Q(tienda__isnull=True) | Q(tienda=tienda),
+        empresa_id=tienda.empresa_id, activo=True)
+    qs = qs.filter(tipo="tarjeta") if metodo == "tarjeta" else qs.exclude(tipo="tarjeta")
+    return qs.exists()
+
+
 class GastoSerializer(serializers.ModelSerializer):
     empleado_nombre = serializers.SerializerMethodField()
     tienda_nombre   = serializers.CharField(source="tienda.nombre", read_only=True)
@@ -94,8 +105,17 @@ class GastoSerializer(serializers.ModelSerializer):
                     cuenta.tienda_id and cuenta.tienda_id != tienda.id):
                 raise serializers.ValidationError(
                     {"cuenta_bancaria": "La cuenta no es de esta tienda."})
-        if attrs.get("metodo_pago", "efectivo") == "efectivo":
+        metodo = attrs.get("metodo_pago", getattr(self.instance, "metodo_pago", "efectivo"))
+        if metodo == "efectivo":
             attrs["cuenta_bancaria"] = None
+        elif (self.instance is None and cuenta is None and tienda is not None
+              and metodo in ("transferencia", "tarjeta")
+              and _hay_cuentas(tienda, metodo)):
+            # Sin cuenta, un gasto por transferencia o tarjeta no sale de
+            # ningún lado: ni del cajón ni del extracto de una cuenta.
+            raise serializers.ValidationError({"cuenta_bancaria": (
+                "Elige con qué tarjeta se pagó." if metodo == "tarjeta"
+                else "Elige de qué cuenta salió la plata.")})
 
         if "categoria" in attrs:
             attrs["categoria"] = nombre_categoria(attrs["categoria"])

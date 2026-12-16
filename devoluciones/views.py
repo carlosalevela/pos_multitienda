@@ -262,7 +262,8 @@ class _DevolucionMixin:
             self.request,
             Devolucion.objects.select_related(
                 "venta__cliente", "separado__cliente", "tienda", "empleado",
-                "autorizado_por", "bono_favor"
+                "autorizado_por", "bono_favor",
+                "cambio_origen__venta__cliente", "cambio_origen__separado__cliente"
             ).prefetch_related("detalles__producto", "reemplazos__producto"),
         )
         if (not es_superadmin(self.request) and
@@ -797,6 +798,15 @@ class CancelarDevolucionView(APIView):
                 {"error": "La devolución ya está cancelada."},
                 status=status.HTTP_400_BAD_REQUEST)
 
+        hijas = list(devolucion.devoluciones_del_cambio.filter(estado="procesada")
+                     .values_list("id", flat=True))
+        if hijas:
+            return Response(
+                {"error": "Lo que se llevó en este cambio ya se devolvió o se cambió "
+                          f"(DEV-{', DEV-'.join(str(h) for h in hijas)}). "
+                          + ("Cancela primero esa." if len(hijas) == 1 else "Cancela primero esas.")},
+                status=status.HTTP_400_BAD_REQUEST)
+
         # El bono de saldo a favor que creó se cancela con ella; si ya se
         # usó, no se puede cancelar (antes de tocar el stock).
         try:
@@ -867,7 +877,11 @@ class DevolucionListView(_DevolucionMixin, generics.ListAPIView):
         if estado    := p.get("estado"):    qs = qs.filter(estado=estado)
         # Ficha del cliente: los cambios y devoluciones de sus compras.
         if cliente   := p.get("cliente_id"):
-            qs = qs.filter(Q(venta__cliente_id=cliente) | Q(separado__cliente_id=cliente))
+            qs = qs.filter(Q(venta__cliente_id=cliente) | Q(separado__cliente_id=cliente)
+                           | Q(cambio_origen__venta__cliente_id=cliente)
+                           | Q(cambio_origen__separado__cliente_id=cliente)
+                           | Q(cambio_origen__cambio_origen__venta__cliente_id=cliente)
+                           | Q(cambio_origen__cambio_origen__separado__cliente_id=cliente))
         if separado  := p.get("separado_id"): qs = qs.filter(separado_id=separado)
         if fecha     := p.get("fecha"):     qs = qs.filter(created_at__date=fecha)
         if fecha_ini := p.get("fechaIni"):  qs = qs.filter(created_at__date__gte=fecha_ini)

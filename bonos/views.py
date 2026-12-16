@@ -16,6 +16,15 @@ from .models import Bono, UsoBono
 # Bonos que no se vendieron: saldo a favor de un separado cancelado o de una
 # devolución o un cambio. No entró plata nueva.
 SALDO_FAVOR = ('separado', 'devolucion')
+# Bono que el cliente compró en una tienda sin el sistema: tampoco entra plata.
+OTRA_TIENDA = 'otra_tienda'
+SIN_PLATA = SALDO_FAVOR + (OTRA_TIENDA,)
+
+ORIGENES = {
+    'aqui':  lambda qs: qs.exclude(metodo_pago__in=SIN_PLATA),
+    'favor': lambda qs: qs.filter(metodo_pago__in=SALDO_FAVOR),
+    'otra':  lambda qs: qs.filter(metodo_pago=OTRA_TIENDA),
+}
 
 
 def _bonos(request):
@@ -145,12 +154,19 @@ class BonoVenderView(APIView):
 
         vuelta = max(Decimal('0'), (monto_rec_dec or valor_dec) - valor_dec)
 
+        # Por transferencia o tarjeta: a qué cuenta o datáfono entró, para
+        # que el cierre lo muestre en esa cuenta.
+        cuenta_id = None
+        if metodo_pago != 'efectivo' and request.data.get('cuenta_destino'):
+            from clientes.views import _cuenta_valida
+            cuenta_id = _cuenta_valida(request.data.get('cuenta_destino'), tienda)
+
         # ── Crear Venta para que aparezca en reportes ────────────────────────
         venta_bono = None
         if sesion_caja_id:
             from ventas.models import Venta
             metodo_venta = _METODO_VENTA.get(metodo_pago, 'efectivo')
-            numero_factura = Venta.generar_numero_factura(empresa_id)
+            numero_factura = Venta.generar_numero_factura(tienda.empresa)
             venta_bono = Venta.objects.create(
                 empresa_id      = empresa_id,
                 tienda_id       = tienda_id,
@@ -163,6 +179,7 @@ class BonoVenderView(APIView):
                 metodo_pago     = metodo_venta,
                 monto_recibido  = monto_rec_dec or valor_dec,
                 vuelto          = vuelta,
+                cuenta_destino_id = cuenta_id,
                 observaciones   = f'Venta de bono de regalo',
             )
 
@@ -175,6 +192,7 @@ class BonoVenderView(APIView):
             monto_recibido   = monto_rec_dec,
             venta_origen     = venta_bono,
             cliente_id       = cliente_id or None,
+            creado_por       = request.user,
         )
 
         # Actualizar la observación de la venta con el código generado
@@ -289,6 +307,11 @@ class BonoListView(generics.ListAPIView):
               .select_related('tienda_origen', 'cliente', 'venta_origen')
               .annotate(n_usos=Count('usos'), ult_uso=Max('usos__created_at')))
         qs = _filtro_estado(qs, self.request.query_params.get('estado'), timezone.localdate())
+        o = ORIGENES.get(self.request.query_params.get('origen') or '')
+        if o:
+            qs = o(qs)
+        if self.request.query_params.get('orden') == 'vence':
+            qs = qs.order_by('fecha_vencimiento', 'id')
         q = (self.request.query_params.get('q') or '').strip()
         if q:
             # Código, cliente o factura (la de la venta del bono o la de una
@@ -315,7 +338,8 @@ class BonoResumenView(APIView):
               'nequi': 'transferencia', 'daviplata': 'transferencia'}
 
     def get(self, request):
-        if getattr(request.user, 'rol', '') not in ('admin', 'superadmin', 'supervisor'):
+        rol = getattr(request.user, 'rol', '')
+        if rol not in ('admin', 'superadmin', 'supervisor', 'cajero'):
             return Response({'error': 'Sin permiso'}, status=status.HTTP_403_FORBIDDEN)
         hoy = timezone.localdate()
         try:
@@ -327,6 +351,14 @@ class BonoResumenView(APIView):
             return Response({'error': 'desde no puede ser después de hasta.'}, status=400)
 
         base = _alcance(request)
+        # «Hoy en esta caja»: la tienda de la caja (hoy_tienda_id), aunque el
+        # admin esté viendo los bonos de todas.
+        tienda_hoy = str(request.query_params.get('hoy_tienda_id')
+                         or request.query_params.get('tienda_id') or '').strip()
+        if rol == 'cajero':
+            # La cajera ve los bonos de su tienda.
+            base = base.filter(tienda_origen_id=request.user.tienda_id)
+            tienda_hoy = str(request.user.tienda_id or '')
         vigentes = base.filter(estado='activo', fecha_vencimiento__gte=hoy)
         def tot(qs, campo='saldo'):
             r = qs.aggregate(t=Sum(campo), n=Count('id'))
@@ -334,7 +366,7 @@ class BonoResumenView(APIView):
 
         # Vendidos en el período: los que se cobraron en la caja (no los de
         # saldo a favor) y cuya venta no se anuló.
-        vendidos = (base.exclude(metodo_pago__in=SALDO_FAVOR)
+        vendidos = (base.exclude(metodo_pago__in=SIN_PLATA)
                     .filter(created_at__date__gte=desde, created_at__date__lte=hasta)
                     .exclude(venta_origen__estado='anulada'))
         por_medio = {}
@@ -369,8 +401,45 @@ class BonoResumenView(APIView):
             e['saldo'] += sal
             e['cantidad'] += n
 
+        # Lo que hay por usar, según de dónde salió.
+        por_origen = {k: tot(f(vigentes)) for k, f in ORIGENES.items()}
+
+        # Registrados de otra tienda en el período, por tienda (para cobrar
+        # entre tiendas).
+        otras = (base.filter(metodo_pago=OTRA_TIENDA, created_at__date__gte=desde,
+                             created_at__date__lte=hasta).exclude(estado='cancelado')
+                 .values('tienda_externa').annotate(t=Sum('valor_original'), n=Count('id'))
+                 .order_by('-t'))
+
+        # Hoy en la caja de la tienda: vendidos, registrados de otra tienda y usados.
+        hoy_d = None
+        if tienda_hoy.isdigit():
+            del_dia = _bonos(request).filter(tienda_origen_id=int(tienda_hoy), created_at__date=hoy) \
+                .exclude(estado='cancelado')
+            vend_hoy = del_dia.exclude(metodo_pago__in=SIN_PLATA).exclude(venta_origen__estado='anulada')
+            medios_hoy = {}
+            for r in vend_hoy.values('metodo_pago').annotate(t=Sum('valor_original')):
+                m = self.MEDIOS.get(r['metodo_pago'], 'otros')
+                medios_hoy[m] = medios_hoy.get(m, 0.0) + float(r['t'] or 0)
+            usos_hoy = (UsoBono.objects.filter(tienda_id=int(tienda_hoy), created_at__date=hoy)
+                        .exclude(venta__estado='anulada').select_related('venta'))
+            hoy_d = {
+                'fecha': hoy.isoformat(),
+                'vendidos': {**tot(vend_hoy, 'valor_original'), 'por_medio': medios_hoy},
+                'otra_tienda': tot(del_dia.filter(metodo_pago=OTRA_TIENDA), 'valor_original'),
+                'usados': {
+                    'total': float(usos_hoy.aggregate(t=Sum('monto_usado'))['t'] or 0),
+                    'cantidad': usos_hoy.count(),
+                    'facturas': [u.venta.numero_factura for u in usos_hoy[:5]],
+                },
+            }
+
         return Response({
             'periodo': {'desde': desde.isoformat(), 'hasta': hasta.isoformat()},
+            'por_origen': por_origen,
+            'otra_tienda': [{'tienda': r['tienda_externa'] or 'Sin nombre', 'total': float(r['t'] or 0),
+                             'cantidad': r['n']} for r in otras],
+            'hoy': hoy_d,
             'por_usar': tot(vigentes),
             'vendidos': {**tot(vendidos, 'valor_original'), 'por_medio': por_medio},
             'usados': {'total': float(u['t'] or 0), 'cantidad': u['n'] or 0},
@@ -388,7 +457,8 @@ class BonoDetailView(generics.RetrieveAPIView):
     lookup_field       = 'codigo'
 
     def get_queryset(self):
-        return (_bonos(self.request).select_related('tienda_origen', 'cliente', 'venta_origen', 'cancelado_por')
+        return (_bonos(self.request).select_related('tienda_origen', 'cliente', 'venta_origen__empleado',
+                                                    'cancelado_por', 'creado_por', 'autorizado_por')
                 .prefetch_related('usos__tienda', 'usos__venta'))
 
 
@@ -434,3 +504,122 @@ class BonoCancelarView(APIView):
             'saldo':  str(bono.saldo),
             'saldo_cancelado': str(saldo_perdido),
         })
+
+
+def _autoriza(request, tienda):
+    """Quién autoriza registrar un bono sin cobro. Supervisora de la tienda o
+    administradora: ella misma. Si no, autoriza_id + autoriza_password de una
+    de ellas (igual que la devolución de plata, con el mismo límite de intentos)."""
+    from django.core.cache import cache
+    from devoluciones.reglas import BLOQUEO_SEG, MAX_INTENTOS, puede_autorizar
+    from usuarios.models import Empleado
+    if puede_autorizar(request.user, tienda):
+        return request.user, None
+    clave = f"bono-autoriza:{request.user.pk}:{tienda.pk}"
+    if (cache.get(clave) or 0) >= MAX_INTENTOS:
+        return None, ('Demasiadas contraseñas equivocadas. Espera 10 minutos.', 429)
+    try:
+        quien = Empleado.objects.select_related('tienda').get(pk=int(request.data.get('autoriza_id')))
+    except (Empleado.DoesNotExist, TypeError, ValueError):
+        return None, ('Elige quién autoriza.', 400)
+    if not puede_autorizar(quien, tienda):
+        return None, (f'{quien.nombre} no puede autorizar en esta tienda.', 400)
+    if not quien.check_password(str(request.data.get('autoriza_password') or '')):
+        n = (cache.get(clave) or 0) + 1
+        cache.set(clave, n, BLOQUEO_SEG)
+        quedan = MAX_INTENTOS - n
+        return None, ('Contraseña equivocada.' + (f' Te quedan {quedan} intentos.' if quedan > 0
+                                                 else ' Espera 10 minutos.'), 400)
+    cache.delete(clave)
+    return quien, None
+
+
+class BonoOtraTiendaView(APIView):
+    """POST /api/bonos/otra-tienda/
+
+    Registra un bono que el cliente compró en una tienda sin el sistema. No se
+    cobra nada ni se crea venta: no suma a ventas, al datáfono ni al efectivo.
+    {"tienda_id", "valor", "tienda_externa", "papel_numero", "fecha_vencimiento"
+     (AAAA-MM-DD, opcional), "cliente_id", "autoriza_id", "autoriza_password"}
+    """
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
+    def post(self, request):
+        from tiendas.models import Tienda
+        d = request.data
+        tiendas = Tienda.objects.filter(pk=d.get('tienda_id') or 0)
+        if not es_superadmin(request):
+            tiendas = tiendas.filter(empresa=get_empresa(request))
+        tienda = tiendas.first()
+        if tienda is None:
+            return Response({'error': 'Tienda no encontrada.'}, status=status.HTTP_404_NOT_FOUND)
+        if (getattr(request.user, 'rol', '') in ('cajero', 'supervisor')
+                and request.user.tienda_id and request.user.tienda_id != tienda.id):
+            return Response({'error': 'Solo puedes registrar bonos en tu tienda.'}, status=403)
+
+        try:
+            valor = Decimal(str(d.get('valor')))
+            if valor <= 0:
+                raise ValueError
+        except (ValueError, ArithmeticError, TypeError):
+            return Response({'error': 'Escribe cuánto le queda al bono.'}, status=400)
+
+        externa = ' '.join(str(d.get('tienda_externa') or '').split())[:100]
+        if len(externa) < 2:
+            return Response({'error': 'Escribe de qué tienda viene el bono.'}, status=400)
+        papel = str(d.get('papel_numero') or '').strip()[:40]
+
+        vence = None
+        if d.get('fecha_vencimiento'):
+            try:
+                vence = date.fromisoformat(str(d.get('fecha_vencimiento'))[:10])
+            except ValueError:
+                return Response({'error': 'La fecha de vencimiento no es válida.'}, status=400)
+            if vence < timezone.localdate():
+                return Response({'error': 'Ese bono ya está vencido.'}, status=400)
+
+        cliente_id = d.get('cliente_id') or None
+        if cliente_id:
+            from clientes.models import Cliente
+            if not Cliente.objects.filter(pk=cliente_id, empresa_id=tienda.empresa_id).exists():
+                return Response({'error': 'Cliente no encontrado.'}, status=400)
+
+        # El mismo papel no se registra dos veces.
+        if papel:
+            otro = (Bono.objects.filter(empresa_id=tienda.empresa_id, metodo_pago=OTRA_TIENDA,
+                                        tienda_externa__iexact=externa, papel_numero__iexact=papel)
+                    .exclude(estado='cancelado').select_related('creado_por').first())
+            if otro:
+                quien = f' por {otro.creado_por.nombre}' if otro.creado_por else ''
+                cuando = timezone.localtime(otro.created_at).strftime('%d/%m/%Y')
+                return Response({'error': f'El bono de papel {papel} de {externa} ya se registró '
+                                          f'el {cuando}{quien}: {otro.codigo}.',
+                                 'codigo': otro.codigo}, status=400)
+
+        autoriza, error = _autoriza(request, tienda)
+        if error:
+            return Response({'error': error[0]}, status=error[1])
+
+        bono = Bono.objects.create(
+            empresa_id=tienda.empresa_id, tienda_origen=tienda,
+            valor_original=valor, saldo=valor,
+            metodo_pago=OTRA_TIENDA, monto_recibido=None,
+            cliente_id=cliente_id, fecha_vencimiento=vence,
+            creado_por=request.user, autorizado_por=autoriza,
+            tienda_externa=externa, papel_numero=papel,
+        )
+        return Response(BonoSerializer(bono).data, status=status.HTTP_201_CREATED)
+
+
+class OtrasTiendasView(APIView):
+    """GET /api/bonos/otras-tiendas/ → las tiendas de donde se han registrado
+    bonos, la más usada primero: [{tienda, cantidad, ultima}]."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        filas = (_bonos(request).filter(metodo_pago=OTRA_TIENDA).exclude(tienda_externa='')
+                 .values('tienda_externa').annotate(n=Count('id'), ult=Max('created_at'))
+                 .order_by('-ult')[:12])
+        return Response([{'tienda': f['tienda_externa'], 'cantidad': f['n'],
+                          'ultima': f['ult'].isoformat() if f['ult'] else None} for f in filas])

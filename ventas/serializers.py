@@ -65,6 +65,8 @@ class VentaSerializer(serializers.ModelSerializer):
     detalles              = DetalleVentaSerializer(many=True)
     pagos                 = PagoVentaSerializer(many=True, required=False, default=list)
     cliente_nombre        = serializers.SerializerMethodField()
+    # Para enviarle el recibo por WhatsApp desde Reportes.
+    cliente_telefono      = serializers.SerializerMethodField()
     empleado_nombre       = serializers.SerializerMethodField()
     tienda_nombre         = serializers.CharField(source="tienda.nombre", read_only=True)
     cuenta_destino_nombre = serializers.SerializerMethodField()
@@ -80,7 +82,7 @@ class VentaSerializer(serializers.ModelSerializer):
         fields = [
             "id", "numero_factura",
             "tienda", "tienda_nombre",
-            "sesion_caja", "sesion_estado", "cliente", "cliente_nombre",
+            "sesion_caja", "sesion_estado", "cliente", "cliente_nombre", "cliente_telefono",
             "empleado", "empleado_nombre",
             "subtotal", "descuento_total", "impuesto_total",
             "total", "metodo_pago",
@@ -100,6 +102,9 @@ class VentaSerializer(serializers.ModelSerializer):
         if obj.cliente:
             return f"{obj.cliente.nombre} {obj.cliente.apellido}"
         return "Consumidor Final"
+
+    def get_cliente_telefono(self, obj):
+        return (obj.cliente.telefono or "") if obj.cliente else ""
 
     def get_empleado_nombre(self, obj):
         if obj.empleado:

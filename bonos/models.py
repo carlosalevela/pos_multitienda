@@ -48,6 +48,19 @@ class Bono(models.Model):
         null=True, blank=True, related_name='bonos_cancelados')
     cancelado_at       = models.DateTimeField(null=True, blank=True)
     motivo_cancelacion = models.CharField(max_length=200, blank=True, default='')
+    # Quién lo creó (vendió o registró).
+    creado_por         = models.ForeignKey(
+        'usuarios.Empleado', on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='bonos_creados')
+    # Bono de otra tienda (metodo_pago = 'otra_tienda'): el cliente lo compró
+    # en una tienda sin el sistema. Aquí no entra plata; se registra para que
+    # lo pueda gastar. tienda_externa = de dónde viene, papel_numero = el
+    # número del bono físico (para no registrarlo dos veces).
+    tienda_externa     = models.CharField(max_length=100, blank=True, default='')
+    papel_numero       = models.CharField(max_length=40, blank=True, default='')
+    autorizado_por     = models.ForeignKey(
+        'usuarios.Empleado', on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='bonos_autorizados')
 
     class Meta:
         db_table = 'bonos'

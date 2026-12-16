@@ -830,3 +830,52 @@ class DashboardAdminView(APIView):
             "desempeno_tiendas":       desempeno,
             "metodos_pago":            metodos_pago,
         })
+
+
+# ── Lo vendido en cada día del mes (calendario de Reportes) ──
+class VentasPorDiaView(APIView):
+    """GET /api/ventas/por-dia/?mes=AAAA-MM&tienda_id=
+
+    Por cada día con movimiento: lo vendido (sin anuladas ni compras de
+    bono), cuántas ventas y si el cierre de caja no cuadró ese día.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from datetime import date
+        from django.db.models.functions import TruncDate
+        hoy = timezone.localdate()
+        try:
+            a, m = (request.query_params.get("mes") or hoy.strftime("%Y-%m")).split("-")
+            ini = date(int(a), int(m), 1)
+        except (ValueError, TypeError):
+            return Response({"error": "mes inválido. Usa AAAA-MM."}, status=400)
+        fin = date(ini.year + (ini.month == 12), ini.month % 12 + 1, 1)
+
+        user = request.user
+        tienda_id = request.query_params.get("tienda_id")
+        if user.rol == "cajero":
+            tienda_id = user.tienda_id
+
+        ventas = scope_qs(request, Venta.objects.all(), campo_empresa="tienda__empresa")
+        ventas = (ventas.filter(created_at__date__gte=ini, created_at__date__lt=fin)
+                  .exclude(estado="anulada").filter(bono_generado__isnull=True))
+        sesiones = scope_qs(request, SesionCaja.objects.all(), campo_empresa="tienda__empresa")
+        sesiones = sesiones.filter(estado="cerrada", fecha_apertura__date__gte=ini,
+                                   fecha_apertura__date__lt=fin)
+        if tienda_id:
+            ventas = ventas.filter(tienda_id=tienda_id)
+            sesiones = sesiones.filter(tienda_id=tienda_id)
+
+        dias = {}
+        for r in (ventas.annotate(d=TruncDate("created_at")).values("d")
+                  .annotate(t=Sum("total"), n=Count("id"))):
+            dias[r["d"]] = {"fecha": r["d"].isoformat(), "total": float(r["t"] or 0),
+                            "cantidad": r["n"], "descuadre": 0.0}
+        for r in (sesiones.annotate(d=TruncDate("fecha_apertura")).values("d")
+                  .annotate(dif=Sum("diferencia"))):
+            e = dias.setdefault(r["d"], {"fecha": r["d"].isoformat(), "total": 0.0,
+                                         "cantidad": 0, "descuadre": 0.0})
+            e["descuadre"] = float(r["dif"] or 0)
+        return Response({"mes": ini.strftime("%Y-%m"),
+                         "dias": [dias[k] for k in sorted(dias)]})

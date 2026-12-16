@@ -1031,7 +1031,7 @@ class AbonosPorFechaView(APIView):
 
         qs = scope_qs(
             request,
-            AbonoSeparado.objects.select_related("separado__cliente", "empleado"),
+            AbonoSeparado.objects.select_related("separado__cliente", "empleado", "cuenta_bancaria"),
             campo_empresa="separado__tienda__empresa",
         )
 
@@ -1054,6 +1054,7 @@ class AbonosPorFechaView(APIView):
             ),
             "monto":           float(a.monto),
             "metodo_pago":     a.metodo_pago,
+            "cuenta_nombre":   a.cuenta_bancaria.nombre if a.cuenta_bancaria else None,
             "created_at":      str(a.created_at),
         } for a in qs]
 

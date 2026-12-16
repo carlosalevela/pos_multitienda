@@ -8,6 +8,7 @@ from .views import (
     AutorizadoresView,
 )
 from .separados import CambioSeparadoView, SeparadoDisponibleView, SeparadosPagadosView
+from .de_cambio import CambioDisponibleView, CambiosRecientesView, DesdeCambioView
 
 urlpatterns = [
     # POST  /api/devoluciones/
@@ -22,6 +23,10 @@ urlpatterns = [
     path("separado/", CambioSeparadoView.as_view(), name="cambio_separado"),
     path("separado/pagados/", SeparadosPagadosView.as_view(), name="separados_pagados"),
     path("separado/<int:pk>/disponible/", SeparadoDisponibleView.as_view(), name="separado_disponible"),
+    # Lo que se llevó en un cambio (DEV-12) se devuelve como si fuera una factura.
+    path("desde-cambio/", DesdeCambioView.as_view(), name="desde_cambio"),
+    path("cambio/<int:pk>/disponible/", CambioDisponibleView.as_view(), name="cambio_disponible"),
+    path("cambio/recientes/", CambiosRecientesView.as_view(), name="cambios_recientes"),
 
     # GET   /api/devoluciones/autorizadores/?tienda_id=
     path("autorizadores/", AutorizadoresView.as_view(), name="devolucion_autorizadores"),

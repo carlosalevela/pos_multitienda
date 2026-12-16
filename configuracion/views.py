@@ -259,19 +259,17 @@ class AppVersionView(APIView):
     permission_classes = [AllowAny]
 
     # Actualiza estos valores al publicar una nueva versión
-    LATEST_VERSION = "1.6.8"
-    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.8/POS_Multitienda_Setup.exe"
-    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.8/app-release.apk"
+    LATEST_VERSION = "1.6.9"
+    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.9/POS_Multitienda_Setup.exe"
+    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.9/app-release.apk"
     # Qué trae (se muestra en la ventana de actualizar). Cortas, para el cajero.
     NOTAS = [
-        "Celular: entra con tu huella (Android), sin escribir la contraseña.",
-        "Cliente en el POS: búscalo por nombre, cédula o celular, sin tildes.",
-        "Cliente nuevo en la misma ventana, con aviso si el celular ya existe.",
-        "Nuevo separado en una ventana ancha, con calendario verde.",
-        "Recibo del separado: copia del cliente y del comercio con firma.",
-        "Devolución o cambio en el computador: una ventana clara en 2 columnas.",
-        "Vaciar carrito con «Dejar en espera» para atender a otro cliente.",
-        "Compras: nueva orden, cuentas por pagar y recibir en 5 pasos.",
+        "Reportes en el computador: todo el día en una lista (ventas, abonos, bonos, cambios y gastos).",
+        "Toca una venta, abono o cambio para ver el detalle, reimprimir o enviarlo por WhatsApp.",
+        "Otra fecha: calendario con lo vendido cada día y los días que no cuadraron.",
+        "Bonos: nueva pantalla para vender, ver el detalle y registrar bonos de otra tienda.",
+        "Un cambio (DEV-…) ahora se puede volver a cambiar, como una factura.",
+        "Gastos por transferencia o tarjeta: ahora piden de qué cuenta sale la plata.",
     ]
     # True solo para arreglos que no pueden esperar: la app pide actualizar
     # al terminar la venta o el cierre en curso, y no deja seguir sin hacerlo.

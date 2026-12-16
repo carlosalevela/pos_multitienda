@@ -23,6 +23,12 @@ class SesionCajaListaSerializer(serializers.ModelSerializer):
         source="ventas_total_ann", max_digits=12, decimal_places=2, read_only=True
     )
     monto_esperado  = serializers.SerializerMethodField()
+    # Reportes muestra la tarjeta del turno con esta lista: sin estos dos
+    # salía «0 ventas» y «Gastos -$0» aunque hubiera ventas y gastos.
+    num_transacciones = serializers.IntegerField(source="num_transacciones_ann", read_only=True)
+    gastos_total    = serializers.DecimalField(
+        source="gastos_total_ann", max_digits=12, decimal_places=2, read_only=True
+    )
 
     class Meta:
         model  = SesionCaja
@@ -32,7 +38,7 @@ class SesionCajaListaSerializer(serializers.ModelSerializer):
             "empleado", "empleado_nombre",
             "diferencia", "ventas_total",
             "monto_final_sistema", "saldo_inicial",
-            "monto_esperado",
+            "monto_esperado", "num_transacciones", "gastos_total",
         ]
 
     def get_empleado_nombre(self, obj):
@@ -83,9 +89,23 @@ class SesionCajaListaSerializer(serializers.ModelSerializer):
     @staticmethod
     def anotaciones():
         _zero = Value(Decimal("0"), output_field=DecimalField())
+        from contabilidad.models import Gasto
+        gastos_subq = (
+            Gasto.objects.filter(sesion_caja=OuterRef("pk"))
+            .values("sesion_caja_id")
+            .annotate(t=Sum("monto"))
+            .values("t")[:1]
+        )
         return {
             "ventas_total_ann": Coalesce(
                 Sum("ventas__total", filter=Q(ventas__estado="completada")),
+                _zero,
+            ),
+            "num_transacciones_ann": Count(
+                "ventas", filter=Q(ventas__estado="completada"), distinct=True,
+            ),
+            "gastos_total_ann": Coalesce(
+                Subquery(gastos_subq, output_field=DecimalField()),
                 _zero,
             ),
         }

@@ -147,6 +147,12 @@ class Devolucion(models.Model):
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
         related_name="devoluciones_autorizadas")
     motivo_plata = models.CharField(max_length=200, blank=True, default="")
+    # Lo que se llevó en un cambio es como una venta nueva: si después lo
+    # devuelve o lo vuelve a cambiar, esta devolución apunta a ese cambio
+    # (DEV-12) en lugar de una factura o un separado.
+    cambio_origen = models.ForeignKey(
+        "self", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="devoluciones_del_cambio")
 
     class Meta:
         indexes = [
@@ -158,11 +164,13 @@ class Devolucion(models.Model):
 
     @property
     def referencia(self) -> str:
-        """Número de lo que se cambió: FAC-000123 o SEP-000058."""
+        """Número de lo que se cambió: FAC-000123, SEP-000058 o DEV-12."""
         if self.venta_id:
             return self.venta.numero_factura
         if self.separado_id:
             return f"SEP-{self.separado_id:06d}"
+        if self.cambio_origen_id:
+            return f"DEV-{self.cambio_origen_id}"
         return ""
 
     @property
@@ -171,6 +179,8 @@ class Devolucion(models.Model):
             return self.venta.cliente
         if self.separado_id:
             return self.separado.cliente
+        if self.cambio_origen_id:
+            return self.cambio_origen.cliente
         return None
 
     def __str__(self):

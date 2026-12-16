@@ -56,6 +56,7 @@ class DevolucionSerializer(serializers.ModelSerializer):
     reemplazos = DetalleReemplazoSerializer(many=True, read_only=True)
     empleado_nombre = serializers.SerializerMethodField()
     cliente_nombre  = serializers.SerializerMethodField()
+    cliente_telefono = serializers.SerializerMethodField()
     tienda_nombre = serializers.CharField(source="tienda.nombre", read_only=True)
     # FAC-000123 o SEP-000058 (los separados pagados también se cambian).
     venta_numero = serializers.CharField(source="referencia", read_only=True)
@@ -74,7 +75,7 @@ class DevolucionSerializer(serializers.ModelSerializer):
         fields = [
             "id", "venta", "venta_numero", "separado", "origen",
             "tienda", "tienda_nombre",
-            "empleado", "empleado_nombre", "cliente_nombre",
+            "empleado", "empleado_nombre", "cliente_nombre", "cliente_telefono",
             "total_devuelto", "metodo_devolucion",
             "tipo",
             "producto_reemplazo",
@@ -120,6 +121,8 @@ class DevolucionSerializer(serializers.ModelSerializer):
         return " ".join(filter(None, [e.nombre, e.apellido])) or None
 
     def get_origen(self, obj):
+        if obj.cambio_origen_id:
+            return "cambio"
         return "separado" if obj.separado_id else "venta"
 
     def get_cliente_nombre(self, obj):
@@ -128,6 +131,10 @@ class DevolucionSerializer(serializers.ModelSerializer):
             return 'Consumidor Final'
         partes = filter(None, [cliente.nombre, cliente.apellido])
         return " ".join(partes) or 'Consumidor Final'
+
+    def get_cliente_telefono(self, obj):
+        cliente = obj.cliente
+        return (getattr(cliente, "telefono", "") or "") if cliente else ""
 
     def get_precio_reemplazo(self, obj):
         if obj.producto_reemplazo:

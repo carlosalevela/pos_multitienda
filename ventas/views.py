@@ -217,6 +217,11 @@ class VentaListView(generics.ListAPIView):
 
         if user.rol == "cajero":
             qs    = qs.filter(tienda_id=user.tienda_id)
+            # Historial de un cliente (ficha del cliente): todas sus compras
+            # en esta tienda, no solo las de hoy.
+            cliente = self.request.query_params.get("cliente_id")
+            if cliente and not self.request.query_params.get("fecha"):
+                return qs.filter(cliente_id=cliente).order_by("-created_at")[:500]
             fecha = self.request.query_params.get("fecha") or str(localdate())
             qs = qs.filter(created_at__date=fecha)
             return qs.order_by("-created_at")[:500]
@@ -813,6 +818,10 @@ class DashboardAdminView(APIView):
                 "inventario_bajo_sku":      stock_bajo,
                 "alertas_criticas":         stock_critico,
                 "balance_mensual":          balance_mensual,
+                # Para el inicio del computador: hoy contra ayer y vendido contra gastos del mes.
+                "ventas_ayer":              float(ventas_ayer),
+                "ventas_mes":               float(ventas_mes),
+                "gastos_mes":               float(gastos_mes),
                 "compras_pendientes":       compras_pendientes,
             },
             "periodo":                periodo,

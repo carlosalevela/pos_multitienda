@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -261,7 +261,8 @@ class _DevolucionMixin:
         qs = scope_qs(
             self.request,
             Devolucion.objects.select_related(
-                "venta", "tienda", "empleado", "autorizado_por", "bono_favor"
+                "venta__cliente", "separado__cliente", "tienda", "empleado",
+                "autorizado_por", "bono_favor"
             ).prefetch_related("detalles__producto", "reemplazos__producto"),
         )
         if (not es_superadmin(self.request) and
@@ -864,6 +865,10 @@ class DevolucionListView(_DevolucionMixin, generics.ListAPIView):
                 qs = qs.filter(tienda_id=tienda_id)
 
         if estado    := p.get("estado"):    qs = qs.filter(estado=estado)
+        # Ficha del cliente: los cambios y devoluciones de sus compras.
+        if cliente   := p.get("cliente_id"):
+            qs = qs.filter(Q(venta__cliente_id=cliente) | Q(separado__cliente_id=cliente))
+        if separado  := p.get("separado_id"): qs = qs.filter(separado_id=separado)
         if fecha     := p.get("fecha"):     qs = qs.filter(created_at__date=fecha)
         if fecha_ini := p.get("fechaIni"):  qs = qs.filter(created_at__date__gte=fecha_ini)
         if fecha_fin := p.get("fechaFin"):  qs = qs.filter(created_at__date__lte=fecha_fin)

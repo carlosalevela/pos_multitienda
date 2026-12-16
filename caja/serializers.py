@@ -718,7 +718,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
             metodo = d.metodo_pago_diferencia if (d.tipo == "cambio" and d.metodo_pago_diferencia) else d.metodo_devolucion
             result.append({
                 "id":                  d.id,
-                "venta_numero":        d.venta.numero_factura,
+                "venta_numero":        d.referencia,
                 "tipo":                d.tipo,
                 "tipo_diferencia":     d.tipo_diferencia or "",
                 "total_devuelto":      float(d.total_devuelto),

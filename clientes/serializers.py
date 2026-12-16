@@ -58,6 +58,7 @@ def _tier_info(obj, tier_configs=None):
 class ClienteSerializer(serializers.ModelSerializer):
     tier_info = serializers.SerializerMethodField()
     saldos    = serializers.SerializerMethodField()
+    compras   = serializers.SerializerMethodField()
 
     class Meta:
         model  = Cliente
@@ -65,7 +66,7 @@ class ClienteSerializer(serializers.ModelSerializer):
             'id', 'empresa', 'tienda', 'nombre', 'apellido', 'cedula_nit',
             'telefono', 'email', 'direccion',
             'activo', 'total_acumulado', 'limite_credito', 'tier_info', 'created_at',
-            'saldos',
+            'saldos', 'compras',
         ]
         read_only_fields = ['id', 'empresa', 'total_acumulado', 'created_at']
         # DRF 3.15 vuelve obligatoria la cédula por la regla «cédula única por
@@ -94,6 +95,21 @@ class ClienteSerializer(serializers.ModelSerializer):
             'proximo_vencimiento': str(vence) if vence else None,
             'credito':             float(d['saldo_credito']),
             'total':               float(d['saldo_separados'] + d['saldo_credito']),
+        }
+
+    def get_compras(self, obj):
+        """Cuándo compró por última vez, cuántas compras y cuánto este año."""
+        todos = self.context.get('compras')
+        if todos is None:
+            from .views import compras_de_clientes
+            todos = compras_de_clientes([obj.id])
+        d = todos.get(obj.id)
+        if not d:
+            return None
+        return {
+            'ultima':     d['ultima'].isoformat() if d['ultima'] else None,
+            'numero':     d['numero'],
+            'total_anio': float(d['total_anio']),
         }
 
     def validate_telefono(self, value):

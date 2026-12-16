@@ -436,7 +436,7 @@ class ResumenCierreView(APIView):
             ]
             detalle_devs.append({
                 "id":                  d.id,
-                "venta_numero":        d.venta.numero_factura,
+                "venta_numero":        d.referencia,
                 "tipo":                d.tipo,
                 "tipo_diferencia":     d.tipo_diferencia or "",
                 "total_devuelto":      float(d.total_devuelto),

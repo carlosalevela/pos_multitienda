@@ -36,10 +36,18 @@ class Devolucion(models.Model):
         ("saldo_favor", "Saldo a favor"),
     ]
 
+    # Viene de una venta (FAC) o de un separado ya pagado (SEP). Uno de los dos.
     venta = models.ForeignKey(
         "ventas.Venta",
         on_delete=models.PROTECT,
         related_name="devoluciones",
+        null=True, blank=True,
+    )
+    separado = models.ForeignKey(
+        "clientes.Separado",
+        on_delete=models.PROTECT,
+        related_name="devoluciones",
+        null=True, blank=True,
     )
     tienda = models.ForeignKey(
         "tiendas.Tienda",
@@ -148,8 +156,25 @@ class Devolucion(models.Model):
             models.Index(fields=["tipo"]),
         ]
 
+    @property
+    def referencia(self) -> str:
+        """Número de lo que se cambió: FAC-000123 o SEP-000058."""
+        if self.venta_id:
+            return self.venta.numero_factura
+        if self.separado_id:
+            return f"SEP-{self.separado_id:06d}"
+        return ""
+
+    @property
+    def cliente(self):
+        if self.venta_id:
+            return self.venta.cliente
+        if self.separado_id:
+            return self.separado.cliente
+        return None
+
     def __str__(self):
-        return f"DEV-{self.id} | {self.venta.numero_factura}"
+        return f"DEV-{self.id} | {self.referencia}"
 
 
 class DetalleDevolucion(models.Model):

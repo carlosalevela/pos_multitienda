@@ -884,8 +884,8 @@ class ResumenRangoView(APIView):
         }
         # Devoluciones por tienda
         dev_tienda = {
-            d["venta__tienda_id"]: float(d["t"] or 0)
-            for d in dev_qs.values("venta__tienda_id").annotate(t=Sum(IMPACTO_VENTAS))
+            d["tienda_id"]: float(d["t"] or 0)
+            for d in dev_qs.values("tienda_id").annotate(t=Sum(IMPACTO_VENTAS))
         }
         comparativo_tiendas = []
         for t in tiendas_raw:

@@ -81,6 +81,24 @@ def saldos_de_clientes(ids):
             r[cid]["saldo_credito"] += saldo
     return r
 
+def compras_de_clientes(ids):
+    """{cliente_id: {ultima, numero, total_anio}}: cuándo compró por última
+    vez, cuántas compras lleva y cuánto compró este año (ventas completadas)."""
+    from django.db.models import Count, Max
+    from ventas.models import Venta
+    if not ids:
+        return {}
+    r = {i: {"ultima": None, "numero": 0, "total_anio": Decimal("0")} for i in ids}
+    base = Venta.objects.filter(cliente_id__in=ids, estado="completada")
+    for x in base.values("cliente_id").annotate(ultima=Max("created_at"), n=Count("id")):
+        r[x["cliente_id"]]["ultima"] = x["ultima"]
+        r[x["cliente_id"]]["numero"] = x["n"]
+    anio = timezone.localdate().year
+    for x in (base.filter(created_at__year=anio).values("cliente_id").annotate(t=Sum("total"))):
+        r[x["cliente_id"]]["total_anio"] = x["t"] or Decimal("0")
+    return r
+
+
 class ClienteListCreateView(generics.ListCreateAPIView):
     serializer_class   = ClienteSerializer
     permission_classes = [IsAuthenticated]
@@ -127,6 +145,7 @@ class ClienteListCreateView(generics.ListCreateAPIView):
         clientes = list(self.filter_queryset(self.get_queryset()))
         contexto = self.get_serializer_context()
         contexto['saldos'] = saldos_de_clientes([c.id for c in clientes])
+        contexto['compras'] = compras_de_clientes([c.id for c in clientes])
         return Response(self.get_serializer_class()(clientes, many=True, context=contexto).data)
 
     def perform_create(self, serializer):
@@ -657,6 +676,37 @@ class EntregarSeparadoView(APIView):
         separado.entregado_at  = timezone.now()
         separado.entregado_por = _get_empleado(request)
         separado.save(update_fields=["entregado_at", "entregado_por"])
+        return Response(SeparadoSerializer(separado, context={"request": request}).data)
+
+
+class FechaLimiteSeparadoView(APIView):
+    """Darle más días a un separado activo: cambia la fecha límite."""
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
+    def post(self, request, pk):
+        from datetime import date, timedelta
+        filtro = {"pk": pk}
+        if not es_superadmin(request):
+            filtro["tienda__empresa"] = get_empresa(request)
+        separado = Separado.objects.select_for_update().filter(**filtro).first()
+        if separado is None:
+            return Response({"error": "Separado no encontrado."}, status=404)
+        if request.user.rol == "cajero" and separado.tienda_id != request.user.tienda_id:
+            return Response({"error": "Ese separado es de otra tienda."}, status=403)
+        if separado.estado != "activo":
+            return Response({"error": f"Este separado está {separado.estado}."}, status=400)
+        try:
+            nueva = date.fromisoformat(str(request.data.get("fecha_limite", "")))
+        except ValueError:
+            return Response({"error": "Escribe la nueva fecha (AAAA-MM-DD)."}, status=400)
+        hoy = timezone.localdate()
+        if nueva < hoy:
+            return Response({"error": "La nueva fecha no puede ser en el pasado."}, status=400)
+        if nueva > hoy + timedelta(days=120):
+            return Response({"error": "Máximo 120 días desde hoy."}, status=400)
+        separado.fecha_limite = nueva
+        separado.save(update_fields=["fecha_limite"])
         return Response(SeparadoSerializer(separado, context={"request": request}).data)
 
 

@@ -57,7 +57,9 @@ class DevolucionSerializer(serializers.ModelSerializer):
     empleado_nombre = serializers.SerializerMethodField()
     cliente_nombre  = serializers.SerializerMethodField()
     tienda_nombre = serializers.CharField(source="tienda.nombre", read_only=True)
-    venta_numero = serializers.CharField(source="venta.numero_factura", read_only=True)
+    # FAC-000123 o SEP-000058 (los separados pagados también se cambian).
+    venta_numero = serializers.CharField(source="referencia", read_only=True)
+    origen = serializers.SerializerMethodField()
 
     producto_reemplazo_nombre = serializers.CharField(source="producto_reemplazo.nombre", read_only=True)
     precio_reemplazo = serializers.SerializerMethodField()
@@ -70,7 +72,7 @@ class DevolucionSerializer(serializers.ModelSerializer):
     class Meta:
         model = Devolucion
         fields = [
-            "id", "venta", "venta_numero",
+            "id", "venta", "venta_numero", "separado", "origen",
             "tienda", "tienda_nombre",
             "empleado", "empleado_nombre", "cliente_nombre",
             "total_devuelto", "metodo_devolucion",
@@ -95,7 +97,7 @@ class DevolucionSerializer(serializers.ModelSerializer):
             "created_at", "detalles", "reemplazos",
         ]
         read_only_fields = [
-            "id", "empleado", "tienda",
+            "id", "empleado", "tienda", "separado",
             "total_devuelto", "estado", "created_at",
             "precio_reemplazo", "subtotal_reemplazo",
             "diferencia", "total_reemplazo",
@@ -117,8 +119,11 @@ class DevolucionSerializer(serializers.ModelSerializer):
             return None
         return " ".join(filter(None, [e.nombre, e.apellido])) or None
 
+    def get_origen(self, obj):
+        return "separado" if obj.separado_id else "venta"
+
     def get_cliente_nombre(self, obj):
-        cliente = getattr(obj.venta, 'cliente', None)
+        cliente = obj.cliente
         if not cliente:
             return 'Consumidor Final'
         partes = filter(None, [cliente.nombre, cliente.apellido])

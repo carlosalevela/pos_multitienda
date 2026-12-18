@@ -622,4 +622,4 @@ class OtrasTiendasView(APIView):
                  .values('tienda_externa').annotate(n=Count('id'), ult=Max('created_at'))
                  .order_by('-ult')[:12])
         return Response([{'tienda': f['tienda_externa'], 'cantidad': f['n'],
-                          'ultima': f['ult'].isoformat() if f['ult'] else None} for f in filas])
+                          'ultima': timezone.localtime(f['ult']).isoformat() if f['ult'] else None} for f in filas])

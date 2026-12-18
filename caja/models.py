@@ -13,6 +13,11 @@ class SesionCaja(models.Model):
     monto_final_sistema  = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     monto_final_real     = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     diferencia           = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    # Cierre con base fija: el cajero deja la base en el cajón y cuenta solo
+    # lo que entrega. monto_final_real sigue siendo TODO lo que había (lo
+    # entregado + esta base), así la diferencia y los reportes no cambian.
+    # Nulo en los cierres de antes (contaban todo, también la base).
+    base_queda           = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     observaciones        = models.TextField(blank=True)
     estado               = models.CharField(max_length=15, choices=ESTADO_CHOICES, default="abierta")
 

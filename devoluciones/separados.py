@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 from django.db import transaction
 from django.db.models import Max, Q, Sum
+from django.utils import timezone
 from django.utils.dateparse import parse_date
 from rest_framework import status
 from rest_framework.response import Response
@@ -374,7 +375,7 @@ class SeparadosPagadosView(APIView):
                 "cliente_nombre": str(s.cliente),
                 "total": float(s.total),
                 "estado": "pagado",
-                "created_at": cuando.isoformat(),
+                "created_at": timezone.localtime(cuando).isoformat(),
                 "entregado": s.entregado_at is not None,
                 # Para la tarjeta del mostrador: «Bolso tejido ×2».
                 "productos": [
@@ -428,7 +429,7 @@ class SeparadoDisponibleView(APIView):
             "venta_id": separado.id,
             "separado": True,
             "numero_factura": _ref(separado.id),
-            "fecha": separado.created_at.date().isoformat(),
+            "fecha": timezone.localdate(separado.created_at).isoformat(),
             "total": float(separado.total),
             "productos": productos,
             "todos_devueltos": len(productos) == 0,

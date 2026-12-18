@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 from django.db import transaction
 from django.db.models import Q, Sum
+from django.utils import timezone
 from django.utils.dateparse import parse_date
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
@@ -178,7 +179,7 @@ class CambioDisponibleView(APIView):
             "cambio": True,
             "numero_factura": f"DEV-{cambio.id}",
             "origen": cambio.referencia,
-            "fecha": cambio.created_at.date().isoformat(),
+            "fecha": timezone.localdate(cambio.created_at).isoformat(),
             "total": float(sum((o.cant[p] * o.precio[p] for p in o.cant), CERO)),
             "productos": productos,
             "todos_devueltos": len(productos) == 0,
@@ -237,7 +238,7 @@ class CambiosRecientesView(APIView):
                 "cliente_nombre": str(cliente) if cliente else "Consumidor final",
                 "total": float(sum((cant[p] * precio[p] for p in cant), CERO)),
                 "estado": "completada",
-                "created_at": d.created_at.isoformat(),
+                "created_at": timezone.localtime(d.created_at).isoformat(),
                 "productos": [
                     nombre[p] + (f" ×{cant[p].normalize():f}" if cant[p] != 1 else "") for p in cant
                 ],

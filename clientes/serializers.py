@@ -1,7 +1,8 @@
+from django.utils import timezone
 from rest_framework import serializers
 
 from core.permissions import get_empresa
-from .models import Cliente, Separado, DetalleSeparado, AbonoSeparado, TierConfig
+from .models import Cliente, Separado, DetalleSeparado, AbonoSeparado, CambioSeparado, TierConfig
 
 
 # ─── TierConfig ─────────────────────────────────────────────────────────────
@@ -107,7 +108,7 @@ class ClienteSerializer(serializers.ModelSerializer):
         if not d:
             return None
         return {
-            'ultima':     d['ultima'].isoformat() if d['ultima'] else None,
+            'ultima':     timezone.localtime(d['ultima']).isoformat() if d['ultima'] else None,
             'numero':     d['numero'],
             'total_anio': float(d['total_anio']),
         }
@@ -190,8 +191,19 @@ class DetalleSeparadoSerializer(serializers.ModelSerializer):
 
 
 # ─── Abono Separado ──────────────────────────────────────────────────────────
+def _cambio_json(c):
+    e = c.empleado
+    return {
+        "id": c.id, "tipo": c.tipo, "antes": c.antes, "despues": c.despues,
+        "motivo": c.motivo, "abono": c.abono_id, "sesion": c.sesion_id,
+        "por": f"{e.nombre} {e.apellido}".strip() if e else "",
+        "fecha": timezone.localtime(c.created_at).isoformat(),
+    }
+
+
 class AbonoSeparadoSerializer(serializers.ModelSerializer):
     empleado_nombre = serializers.SerializerMethodField()
+    corregido       = serializers.SerializerMethodField()
     cliente_nombre  = serializers.SerializerMethodField()
     cuenta_nombre   = serializers.SerializerMethodField()
     cuenta_tipo     = serializers.SerializerMethodField()
@@ -200,8 +212,15 @@ class AbonoSeparadoSerializer(serializers.ModelSerializer):
         model  = AbonoSeparado
         fields = ['id', 'separado', 'empleado', 'empleado_nombre',
                   'cliente_nombre', 'monto', 'metodo_pago',
-                  'cuenta_nombre', 'cuenta_tipo', 'created_at']
+                  'cuenta_nombre', 'cuenta_tipo', 'created_at', 'corregido']
         read_only_fields = ['id', 'empleado', 'created_at']
+
+    def get_corregido(self, obj):
+        """El último cambio de tipo de pago de este abono, o None."""
+        cambios = [c for c in obj.cambios.all() if c.tipo == "pago"]
+        if not cambios:
+            return None
+        return _cambio_json(max(cambios, key=lambda c: c.created_at))
 
     def get_cuenta_nombre(self, obj):
         return obj.cuenta_bancaria.nombre if obj.cuenta_bancaria else None
@@ -235,6 +254,7 @@ class SeparadoSerializer(serializers.ModelSerializer):
     bono_saldo         = serializers.SerializerMethodField()
     bono_estado        = serializers.SerializerMethodField()
     bono_vence         = serializers.SerializerMethodField()
+    cambios            = serializers.SerializerMethodField()
 
     class Meta:
         model  = Separado
@@ -247,7 +267,7 @@ class SeparadoSerializer(serializers.ModelSerializer):
             'created_at', 'detalles', 'abonos',
             'entregado_at', 'entregado_por_nombre',
             'bono_codigo', 'bono_saldo', 'bono_estado', 'bono_vence',
-            'motivo_cancelacion',
+            'motivo_cancelacion', 'cambios',
         ]
         read_only_fields = [
             'id', 'total', 'abono_acumulado',
@@ -264,6 +284,9 @@ class SeparadoSerializer(serializers.ModelSerializer):
 
     def get_bono_saldo(self, obj):
         return float(obj.bono_saldo_favor.saldo) if obj.bono_saldo_favor_id else None
+
+    def get_cambios(self, obj):
+        return [_cambio_json(c) for c in sorted(obj.cambios.all(), key=lambda c: c.created_at, reverse=True)]
 
     def get_bono_vence(self, obj):
         b = obj.bono_saldo_favor
@@ -306,7 +329,7 @@ class SeparadoSerializer(serializers.ModelSerializer):
         if value is None:
             raise serializers.ValidationError('La fecha límite es obligatoria.')
         from django.utils import timezone
-        if value < timezone.now().date():
+        if value < timezone.localdate():
             raise serializers.ValidationError('La fecha límite no puede ser en el pasado.')
         return value
 

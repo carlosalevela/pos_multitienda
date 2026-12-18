@@ -1435,9 +1435,9 @@ class CuentasPagarView(APIView):
         qs = scope_qs(request, qs, campo_empresa="proveedor__empresa", tienda_id=tienda_id)
 
         if solo_vencidas:
-            qs = qs.filter(fecha_vencimiento__lt=tz.now().date())
+            qs = qs.filter(fecha_vencimiento__lt=tz.localdate())
 
-        hoy = tz.now().date()
+        hoy = tz.localdate()
         compras = []
         total_deuda = 0.0
         qs = qs.prefetch_related("detalles__distribuciones__tienda")
@@ -1460,8 +1460,8 @@ class CuentasPagarView(APIView):
                 "tienda_id":        c.tienda_id,
                 "tienda_nombre":    c.tienda.nombre if c.tienda else "Multi-tienda",
                 "total":            float(c.total),
-                "fecha_orden":      c.fecha_orden.date().isoformat(),
-                "fecha_recepcion":  c.fecha_recepcion.date().isoformat() if c.fecha_recepcion else None,
+                "fecha_orden":      tz.localdate(c.fecha_orden).isoformat(),
+                "fecha_recepcion":  tz.localdate(c.fecha_recepcion).isoformat() if c.fecha_recepcion else None,
                 "va_para":          va_para,
                 "fecha_vencimiento": c.fecha_vencimiento.isoformat() if c.fecha_vencimiento else None,
                 "dias_vencido":     dias_vencido,

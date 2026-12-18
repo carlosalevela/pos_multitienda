@@ -12,9 +12,9 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from caja.models import SesionCaja, MovimientoCaja
-from core.permissions import EsAdminOSupervisor, es_superadmin, get_empresa, scope_qs
+from core.permissions import EsAdmin, EsAdminOSupervisor, EsAdminSupervisorOCajero, es_superadmin, get_empresa, scope_qs
 from productos.models import Inventario, MovimientoInventario, Producto
-from .models import Cliente, Separado, AbonoSeparado, DetalleSeparado, TierConfig
+from .models import Cliente, Separado, AbonoSeparado, CambioSeparado, DetalleSeparado, TierConfig
 from .serializers import ClienteSerializer, ClienteSimpleSerializer, SeparadoSerializer, TierConfigSerializer
 
 
@@ -252,7 +252,8 @@ class SeparadoListCreateView(generics.ListCreateAPIView):
             self.request,
             Separado.objects.select_related(
                 "cliente", "tienda", "empleado", "entregado_por", "bono_saldo_favor"
-            ).prefetch_related("detalles__producto", "abonos__empleado", "abonos__cuenta_bancaria"),
+            ).prefetch_related("detalles__producto", "abonos__empleado", "abonos__cuenta_bancaria",
+                               "abonos__cambios__empleado", "cambios__empleado"),
         )
 
         tienda_id      = self.request.query_params.get("tienda_id")
@@ -705,14 +706,22 @@ class FechaLimiteSeparadoView(APIView):
             return Response({"error": "La nueva fecha no puede ser en el pasado."}, status=400)
         if nueva > hoy + timedelta(days=120):
             return Response({"error": "Máximo 120 días desde hoy."}, status=400)
+        antes = separado.fecha_limite
         separado.fecha_limite = nueva
         separado.save(update_fields=["fecha_limite"])
+        if antes != nueva:
+            CambioSeparado.objects.create(
+                separado=separado, tipo="fecha", empleado=_get_empleado(request),
+                antes=antes.isoformat() if antes else "sin fecha", despues=nueva.isoformat(),
+                motivo=str(request.data.get("motivo") or "").strip()[:200],
+            )
         return Response(SeparadoSerializer(separado, context={"request": request}).data)
 
 
 # ── Cambiar producto de un separado activo ────────────────
 class CambiarProductoSeparadoView(APIView):
-    permission_classes = [EsAdminOSupervisor]
+    # El cajero también puede: ya hace cambios de producto en ventas.
+    permission_classes = [EsAdminSupervisorOCajero]
 
     @transaction.atomic
     def post(self, request, pk):
@@ -725,6 +734,9 @@ class CambiarProductoSeparadoView(APIView):
             ).get(**filtro)
         except Separado.DoesNotExist:
             return Response({"error": "Separado no encontrado."}, status=404)
+
+        if request.user.rol in ("supervisor", "cajero") and separado.tienda_id != request.user.tienda_id:
+            return Response({"error": "Ese separado es de otra tienda."}, status=403)
 
         if separado.estado != "activo":
             return Response(
@@ -844,6 +856,10 @@ class CambiarProductoSeparadoView(APIView):
         )
 
         # ── Actualizar detalle ────────────────────────────
+        def _cant(c):
+            t = f"{c:f}"
+            return t.rstrip("0").rstrip(".") if "." in t else t
+        antes_txt = f"{detalle.producto.nombre} ×{_cant(detalle.cantidad)} · ${detalle.subtotal:,.0f}".replace(",", ".")
         old_subtotal   = detalle.subtotal
         nuevo_subtotal = nueva_cantidad * nuevo_precio
 
@@ -864,6 +880,13 @@ class CambiarProductoSeparadoView(APIView):
             separado.estado = "pagado"   # quedó cubierto con lo abonado
         separado.save()
 
+        CambioSeparado.objects.create(
+            separado=separado, tipo="producto", empleado=_get_empleado(request),
+            antes=antes_txt[:200],
+            despues=f"{nuevo_producto.nombre} ×{_cant(nueva_cantidad)} · ${nuevo_subtotal:,.0f}".replace(",", ".")[:200],
+            motivo=str(request.data.get("motivo") or "").strip()[:200],
+        )
+
         return Response({
             "detail": (
                 f"Producto cambiado a '{nuevo_producto.nombre}' "
@@ -879,6 +902,156 @@ class CambiarProductoSeparadoView(APIView):
             "nueva_cantidad":     float(nueva_cantidad),
             "nuevo_precio":       float(nuevo_precio),
             "nuevo_subtotal":     float(nuevo_subtotal),
+        })
+
+
+# ── Corregir cómo se pagó un abono ────────────────────────
+_NOMBRE_METODO = {"efectivo": "efectivo", "transferencia": "transferencia", "tarjeta": "tarjeta"}
+
+
+def _texto_pago(metodo, cuenta):
+    """'efectivo', 'transferencia · Nequi', 'tarjeta'."""
+    t = _NOMBRE_METODO.get(metodo, metodo)
+    return f"{t} · {cuenta.nombre}" if cuenta else t
+
+
+def _movimiento_de_abono(abono):
+    """El movimiento de caja que se creó con el abono. No hay un enlace
+    directo: es el del mismo separado, monto, método y cuenta, creado en el
+    mismo momento. None si el abono no entró a ninguna caja."""
+    from datetime import timedelta as _td
+    qs = MovimientoCaja.objects.filter(
+        tipo="abono_separado", referencia_id=abono.separado_id,
+        monto=abono.monto, metodo_pago=abono.metodo_pago,
+        cuenta_bancaria_id=abono.cuenta_bancaria_id,
+        created_at__gte=abono.created_at - _td(seconds=30),
+        created_at__lte=abono.created_at + _td(seconds=30),
+    ).select_related("sesion")
+    if abono.empleado_id:
+        mismo = [m for m in qs if m.empleado_id == abono.empleado_id]
+        qs = mismo or list(qs)
+    else:
+        qs = list(qs)
+    if not qs:
+        return None
+    return min(qs, key=lambda m: abs((m.created_at - abono.created_at).total_seconds()))
+
+
+def _turno_corregido(sesion, monto, antes, despues):
+    """Cómo queda el cuadre guardado de un turno cerrado si `monto` deja de
+    (o empieza a) ser efectivo. None si no hay nada guardado que arreglar."""
+    if sesion is None:
+        return None
+    info = {
+        "id": sesion.id, "estado": sesion.estado,
+        "fecha": timezone.localdate(sesion.fecha_apertura).isoformat(),
+        "empleado": (f"{sesion.empleado.nombre} {sesion.empleado.apellido}".strip()
+                     if sesion.empleado else ""),
+    }
+    if sesion.estado != "cerrada" or sesion.monto_final_sistema is None:
+        return info
+    delta = Decimal("0")
+    if antes == "efectivo":
+        delta -= monto
+    if despues == "efectivo":
+        delta += monto
+    debia = sesion.monto_final_sistema
+    contado = sesion.monto_final_real if sesion.monto_final_real is not None else debia + (sesion.diferencia or 0)
+    info.update({
+        "debia_antes": float(debia), "debia_despues": float(debia + delta),
+        "contado": float(contado),
+        "diferencia_antes": float(contado - debia),
+        "diferencia_despues": float(contado - (debia + delta)),
+        "_delta": delta,
+    })
+    return info
+
+
+class CambiarPagoAbonoView(APIView):
+    """POST /api/clientes/separados/<pk>/abonos/<abono_id>/cambiar-pago/
+    {metodo_pago, cuenta_destino?, motivo, solo_ver?}
+
+    Arregla un abono que quedó con el tipo de pago equivocado (pagó por
+    Nequi y quedó como efectivo, o al revés). Cambia el abono y su
+    movimiento de caja, y si el turno ya cerró, recalcula lo que «debía
+    haber» y la diferencia guardados. Con solo_ver=true no guarda nada:
+    devuelve cómo quedaría el turno."""
+    permission_classes = [EsAdmin]
+
+    @transaction.atomic
+    def post(self, request, pk, abono_id):
+        filtro = {"pk": pk}
+        if not es_superadmin(request):
+            filtro["tienda__empresa"] = get_empresa(request)
+        separado = Separado.objects.select_for_update().filter(**filtro).first()
+        if separado is None:
+            return Response({"error": "Separado no encontrado."}, status=404)
+        abono = (AbonoSeparado.objects.select_for_update()
+                 .select_related("cuenta_bancaria").filter(pk=abono_id, separado=separado).first())
+        if abono is None:
+            return Response({"error": "Ese pago no es de este separado."}, status=404)
+        if (abono.metodo_pago or "").startswith("bono"):
+            return Response({"error": "Ese pago se hizo con un bono y no se puede cambiar."}, status=400)
+
+        metodo = str(request.data.get("metodo_pago") or "").strip()
+        if metodo not in {m[0] for m in MovimientoCaja.METODO_CHOICES}:
+            return Response({"error": "Elige cómo pagó: efectivo, transferencia o tarjeta."}, status=400)
+        cuenta_id = None if metodo == "efectivo" else _cuenta_valida(
+            request.data.get("cuenta_destino"), separado.tienda)
+        if metodo == abono.metodo_pago and cuenta_id == abono.cuenta_bancaria_id:
+            return Response({"error": "Ese pago ya está así. Elige otro tipo de pago o cuenta."}, status=400)
+
+        from configuracion.models import CuentaBancaria
+        cuenta = CuentaBancaria.objects.filter(pk=cuenta_id).first() if cuenta_id else None
+        antes_txt = _texto_pago(abono.metodo_pago, abono.cuenta_bancaria)
+        despues_txt = _texto_pago(metodo, cuenta)
+
+        mov = _movimiento_de_abono(abono)
+        sesion = None
+        if mov is not None:
+            sesion = SesionCaja.objects.select_for_update().select_related("empleado").get(pk=mov.sesion_id)
+        turno = _turno_corregido(sesion, abono.monto, abono.metodo_pago, metodo)
+
+        if str(request.data.get("solo_ver") or "").lower() in ("1", "true", "si", "sí"):
+            if turno:
+                turno.pop("_delta", None)
+            return Response({"antes": antes_txt, "despues": despues_txt,
+                             "monto": float(abono.monto), "turno": turno})
+
+        motivo = str(request.data.get("motivo") or "").strip()[:200]
+        if not motivo:
+            return Response({"error": "Escribe por qué se cambia."}, status=400)
+
+        metodo_antes = abono.metodo_pago
+        abono.metodo_pago = metodo
+        abono.cuenta_bancaria_id = cuenta_id
+        abono.save(update_fields=["metodo_pago", "cuenta_bancaria"])
+        if mov is not None:
+            mov.metodo_pago = metodo
+            mov.cuenta_bancaria_id = cuenta_id
+            mov.save(update_fields=["metodo_pago", "cuenta_bancaria"])
+        if turno and "_delta" in turno and turno["_delta"] != 0:
+            sesion.monto_final_sistema += turno["_delta"]
+            if sesion.monto_final_real is not None:
+                sesion.diferencia = sesion.monto_final_real - sesion.monto_final_sistema
+            sesion.save(update_fields=["monto_final_sistema", "diferencia"])
+        if turno:
+            turno.pop("_delta", None)
+
+        CambioSeparado.objects.create(
+            separado=separado, tipo="pago", empleado=_get_empleado(request),
+            antes=antes_txt, despues=despues_txt, motivo=motivo,
+            abono=abono, sesion=sesion,
+        )
+        separado = (Separado.objects.select_related("cliente", "tienda", "empleado", "entregado_por", "bono_saldo_favor")
+                    .prefetch_related("detalles__producto", "abonos__empleado", "abonos__cuenta_bancaria",
+                                      "abonos__cambios__empleado", "cambios__empleado")
+                    .get(pk=separado.pk))
+        return Response({
+            "detail": f"Listo: el pago de ${abono.monto:,.0f} ahora dice {despues_txt}.".replace(",", "."),
+            "antes": antes_txt, "despues": despues_txt, "metodo_antes": metodo_antes,
+            "turno": turno,
+            "separado": SeparadoSerializer(separado, context={"request": request}).data,
         })
 
 
@@ -921,7 +1094,7 @@ class ClienteResumenView(APIView):
                 "saldo_pendiente": float(ultimo.saldo_pendiente),
                 "estado":          ultimo.estado,
                 "fecha_limite":    str(ultimo.fecha_limite) if ultimo.fecha_limite else None,
-                "created_at":      str(ultimo.created_at),
+                "created_at":      timezone.localtime(ultimo.created_at).isoformat(),
             } if ultimo else None,
         })
 
@@ -1002,7 +1175,7 @@ class CreditosClienteView(APIView):
                 'total':            float(v.total),
                 'total_pagado':     float(v.total_pagado),
                 'saldo_pendiente':  float(max(saldo, Decimal('0'))),
-                'fecha':            v.created_at.isoformat(),
+                'fecha':            timezone.localtime(v.created_at).isoformat(),
                 'estado_credito':   'pagado' if saldo <= 0 else 'pendiente',
                 # Para elegir a qué cuenta de esa tienda entra un abono.
                 'tienda_id':        v.tienda_id,
@@ -1055,7 +1228,7 @@ class AbonosPorFechaView(APIView):
             "monto":           float(a.monto),
             "metodo_pago":     a.metodo_pago,
             "cuenta_nombre":   a.cuenta_bancaria.nombre if a.cuenta_bancaria else None,
-            "created_at":      str(a.created_at),
+            "created_at":      timezone.localtime(a.created_at).isoformat(),
         } for a in qs]
 
         return Response({

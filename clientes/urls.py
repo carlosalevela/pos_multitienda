@@ -4,7 +4,7 @@ from .views import (
     ClienteResumenView, CreditosClienteView,
     SeparadoListCreateView, SeparadoDetailView,
     AbonarSeparadoView, CancelarSeparadoView, CambiarProductoSeparadoView,
-    EntregarSeparadoView, FechaLimiteSeparadoView,
+    EntregarSeparadoView, FechaLimiteSeparadoView, CambiarPagoAbonoView,
     AlertasSeparadosView, AbonosPorFechaView, RecordatoriosSeparadosView,
     TierConfigListCreateView, TierConfigDetailView,
 )
@@ -34,4 +34,5 @@ urlpatterns = [
     path("separados/<int:pk>/fecha-limite/",     FechaLimiteSeparadoView.as_view(),      name="fecha_limite_separado"),
     path("separados/<int:pk>/cancelar/",         CancelarSeparadoView.as_view(),         name="cancelar_separado"),
     path("separados/<int:pk>/cambiar-producto/", CambiarProductoSeparadoView.as_view(),  name="cambiar_producto_separado"),
+    path("separados/<int:pk>/abonos/<int:abono_id>/cambiar-pago/", CambiarPagoAbonoView.as_view(), name="cambiar_pago_abono"),
 ]

@@ -593,7 +593,7 @@ def liquidacion_json(lq):
         "anexos": [documento_json(d) for d in lq.anexos.all()],
         "pagos": [pago_json(p) for p in pagos], "pagado": sum(p.valor for p in pagos),
         "tienda_nombre": t.tienda.nombre, "ciudad": t.tienda.ciudad,
-        "created_at": lq.created_at,
+        "created_at": timezone.localtime(lq.created_at),
     }
 
 

@@ -70,7 +70,7 @@ class Bono(models.Model):
         if not self.codigo:
             self.codigo = _generar_codigo()
         if not self.fecha_vencimiento:
-            self.fecha_vencimiento = (timezone.now() + timedelta(days=365)).date()
+            self.fecha_vencimiento = timezone.localdate() + timedelta(days=365)
         super().save(*args, **kwargs)
 
     @property
@@ -78,7 +78,7 @@ class Bono(models.Model):
         return (
             self.estado == 'activo'
             and self.saldo > 0
-            and self.fecha_vencimiento >= timezone.now().date()
+            and self.fecha_vencimiento >= timezone.localdate()
         )
 
     def __str__(self):

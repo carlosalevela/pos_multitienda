@@ -127,3 +127,30 @@ class AbonoSeparado(models.Model):
 
     class Meta:
         db_table = "abonos_separados"
+
+
+class CambioSeparado(models.Model):
+    """Lo que se le cambió a un separado: cómo se pagó un abono, el producto
+    o la fecha límite. Queda quién, cuándo, qué había antes y por qué."""
+    TIPOS = [
+        ("pago",     "Tipo de pago de un abono"),
+        ("producto", "Producto"),
+        ("fecha",    "Fecha límite"),
+    ]
+
+    separado   = models.ForeignKey(Separado, on_delete=models.CASCADE, related_name="cambios")
+    tipo       = models.CharField(max_length=10, choices=TIPOS)
+    empleado   = models.ForeignKey("usuarios.Empleado", on_delete=models.SET_NULL, null=True)
+    antes      = models.CharField(max_length=200)
+    despues    = models.CharField(max_length=200)
+    motivo     = models.CharField(max_length=200, blank=True, default="")
+    # Solo en los cambios de pago: el abono y el turno de caja que se arregló.
+    abono      = models.ForeignKey(AbonoSeparado, on_delete=models.SET_NULL,
+                                   null=True, blank=True, related_name="cambios")
+    sesion     = models.ForeignKey("caja.SesionCaja", on_delete=models.SET_NULL,
+                                   null=True, blank=True, related_name="cambios_separados")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "cambios_separados"
+        ordering = ["-created_at"]

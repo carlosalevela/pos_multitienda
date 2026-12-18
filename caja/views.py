@@ -58,7 +58,7 @@ class AbrirCajaView(APIView):
                     f"{sesion_abierta.empleado.nombre} {sesion_abierta.empleado.apellido}"
                     if sesion_abierta.empleado else "Desconocido"
                 ),
-                "desde": sesion_abierta.fecha_apertura,
+                "desde": timezone.localtime(sesion_abierta.fecha_apertura),
             }, status=400)
 
         try:
@@ -78,7 +78,7 @@ class AbrirCajaView(APIView):
             "sesion_id":      sesion.id,
             "tienda_id":      tienda_id,
             "monto_inicial":  float(monto_inicial),
-            "fecha_apertura": sesion.fecha_apertura,
+            "fecha_apertura": timezone.localtime(sesion.fecha_apertura),
         }, status=201)
 
 
@@ -109,6 +109,7 @@ class CerrarCajaView(APIView):
 
         monto_real    = serializer.validated_data["monto_final_real"]
         observaciones = serializer.validated_data.get("observaciones", "")
+        base_queda    = serializer.validated_data.get("base_queda")
 
         # Efectivo de ventas normales
         v_ef_puro = Venta.objects.filter(
@@ -165,6 +166,7 @@ class CerrarCajaView(APIView):
         sesion.monto_final_sistema = monto_sistema
         sesion.monto_final_real    = monto_real
         sesion.diferencia          = diferencia
+        sesion.base_queda          = base_queda
         sesion.observaciones       = observaciones
         sesion.estado              = "cerrada"
         sesion.fecha_cierre        = timezone.now()
@@ -188,6 +190,8 @@ class CerrarCajaView(APIView):
             "total_devoluciones":      float(neto_dev_efectivo),
             "monto_final_sistema":  float(monto_sistema),
             "monto_final_real":     float(monto_real),
+            "base_queda":           float(base_queda) if base_queda is not None else None,
+            "monto_entregado":      float(monto_real - (base_queda or 0)),
             "diferencia":           float(diferencia),
             "estado_diferencia": (
                 "Cuadre exacto" if diferencia == 0
@@ -244,9 +248,14 @@ class SesionCajaListView(generics.ListAPIView):
         fecha        = self.request.query_params.get("fecha")
         estado       = self.request.query_params.get("estado", "cerrada")
         mis_sesiones = self.request.query_params.get("mis_sesiones")
+        # Formatos diarios pide un mes entero: desde=2026-12-01&hasta=2026-12-31
+        desde        = self.request.query_params.get("desde")
+        hasta        = self.request.query_params.get("hasta")
 
         if tienda_id:    qs = qs.filter(tienda_id=tienda_id)
         if fecha:        qs = qs.filter(Q(fecha_apertura__date=fecha) | Q(fecha_cierre__date=fecha))
+        if desde:        qs = qs.filter(fecha_apertura__date__gte=desde)
+        if hasta:        qs = qs.filter(fecha_apertura__date__lte=hasta)
         if mis_sesiones: qs = qs.filter(empleado=self.request.user)
         return qs.filter(estado=estado)
 
@@ -491,7 +500,7 @@ class ResumenCierreView(APIView):
             "sesion_id":       sesion.id,
             "tienda_nombre":   sesion.tienda.nombre,
             "empleado_nombre": nombre,
-            "fecha_apertura":  sesion.fecha_apertura,
+            "fecha_apertura":  timezone.localtime(sesion.fecha_apertura),
             "monto_inicial":   float(sesion.monto_inicial),
             "ventas": {
                 "efectivo":          float(v_efectivo),
@@ -602,6 +611,8 @@ class SesionGastosView(APIView):
             "id", "categoria", "descripcion",
             "monto", "metodo_pago", "visibilidad", "tipo_gasto", "created_at",
         ))
+        for g in gastos:  # en hora de Colombia, no UTC
+            g["created_at"] = timezone.localtime(g["created_at"])
 
         totales = qs.aggregate(
             total=Sum("monto"),
@@ -646,7 +657,7 @@ class VerificarReporteView(APIView):
                 "sesion_id": s.id,
                 "tienda":    s.tienda.nombre,
                 "empleado":  f"{s.empleado.nombre} {s.empleado.apellido}" if s.empleado else "—",
-                "desde":     s.fecha_apertura.strftime("%H:%M"),
+                "desde":     timezone.localtime(s.fecha_apertura).strftime("%H:%M"),
             }
             for s in qs
         ]
@@ -784,8 +795,8 @@ class DashboardCajaView(APIView):
                     f"{s.empleado.nombre} {s.empleado.apellido}" if s.empleado else "—"
                 ),
                 "diferencia":   float(s.diferencia),
-                "fecha":        s.fecha_apertura.date().isoformat(),
-                "fecha_cierre": s.fecha_cierre.isoformat() if s.fecha_cierre else None,
+                "fecha":        timezone.localdate(s.fecha_apertura).isoformat(),
+                "fecha_cierre": timezone.localtime(s.fecha_cierre).isoformat() if s.fecha_cierre else None,
             }
             for s in (
                 _tienda(_scope(
@@ -832,7 +843,7 @@ class EnviarFormatoDiarioWhatsAppView(APIView):
             return Response({"error": "Falta el archivo PDF."}, status=400)
 
         pdf_bytes = pdf_file.read()
-        fecha     = sesion.fecha_cierre.strftime("%Y-%m-%d") if sesion.fecha_cierre else sesion.fecha_apertura.strftime("%Y-%m-%d")
+        fecha     = timezone.localdate(sesion.fecha_cierre or sesion.fecha_apertura).isoformat()
         filename  = f"REGISTRO_{sesion.id}_{fecha}_{sesion.tienda.nombre.replace(' ', '_')}.pdf"
 
         import logging
@@ -881,7 +892,7 @@ class EnviarPdfWhatsAppView(APIView):
             return Response({"error": "Falta el archivo PDF."}, status=400)
 
         pdf_bytes = pdf_file.read()
-        fecha     = sesion.fecha_cierre.strftime("%Y-%m-%d") if sesion.fecha_cierre else sesion.fecha_apertura.strftime("%Y-%m-%d")
+        fecha     = timezone.localdate(sesion.fecha_cierre or sesion.fecha_apertura).isoformat()
         filename  = f"CIERRE_{sesion.id}_{fecha}_{sesion.tienda.nombre.replace(' ', '_')}.pdf"
         caption   = f"Cierre de Caja #{sesion.id} - {sesion.tienda.nombre} ({fecha})"
 

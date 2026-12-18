@@ -869,7 +869,7 @@ class DashboardInventarioView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        inicio_mes = timezone.now().replace(
+        inicio_mes = timezone.localtime().replace(
             day=1, hour=0, minute=0, second=0, microsecond=0)
 
         tienda_id = request.query_params.get("tienda_id")
@@ -1224,7 +1224,7 @@ class ExportarInventarioView(APIView):
         ]
         N = len(COLUMNAS)
         ultima_col = get_column_letter(N)
-        now = timezone.now()
+        now = timezone.localtime()
 
         ws.row_dimensions[1].height = 32
         ws.merge_cells(f"A1:{ultima_col}1")
@@ -1302,7 +1302,7 @@ class ExportarInventarioView(APIView):
 
             categoria   = inv.producto.categoria.nombre \
                           if inv.producto.categoria else "Sin categoría"
-            actualizado = inv.updated_at.strftime("%d/%m/%Y %H:%M") \
+            actualizado = timezone.localtime(inv.updated_at).strftime("%d/%m/%Y %H:%M") \
                           if inv.updated_at else ""
 
             celdas = [
@@ -1532,7 +1532,7 @@ class ExportarInventarioView(APIView):
                 fondo3 = PatternFill("solid", fgColor=C_ROJO_L) if num % 2 == 0 else None
                 celdas3 = [
                     (num,                                "center", f_normal, None),
-                    (mov.created_at.strftime("%d/%m/%Y %H:%M"), "center", f_normal, None),
+                    (timezone.localtime(mov.created_at).strftime("%d/%m/%Y %H:%M"), "center", f_normal, None),
                     (mov.producto.nombre,                "left",   f_bold,  None),
                     (mov.tienda.nombre,                  "left",   f_normal, None),
                     (empleado_nombre,                    "left",   f_normal, None),
@@ -1636,7 +1636,7 @@ class ExportarInventarioView(APIView):
                 fuente_origen = _origen_color.get(origen, f_normal)
                 celdas4 = [
                     (num,                                       "center", f_normal,      None),
-                    (aj.created_at.strftime("%d/%m/%Y %H:%M"), "center", f_normal,      None),
+                    (timezone.localtime(aj.created_at).strftime("%d/%m/%Y %H:%M"), "center", f_normal,      None),
                     (aj.producto.nombre,                        "left",   f_bold,        None),
                     (aj.tienda.nombre,                          "left",   f_normal,      None),
                     (empleado_nombre,                           "left",   f_normal,      None),
@@ -2025,7 +2025,7 @@ def _hoja_llegadas(wb, movs, empresa_nombre, tienda_label, now, border, ac, ar, 
         emp = f"{m.empleado.nombre} {m.empleado.apellido}" if m.empleado else "—"
         celdas = [
             (num, "c", f_normal, None),
-            (m.created_at.strftime("%d/%m/%Y %H:%M"), "c", f_normal, None),
+            (timezone.localtime(m.created_at).strftime("%d/%m/%Y %H:%M"), "c", f_normal, None),
             (m.producto.nombre, "l", f_bold, None),
             (m.producto.categoria.nombre if m.producto.categoria else "—", "l", f_normal, None),
             (m.tienda.nombre, "l", f_normal, None),

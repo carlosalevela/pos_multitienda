@@ -407,7 +407,7 @@ class VentaDisponibleDevolucionView(APIView):
         return Response({
             "venta_id":        venta.id,
             "numero_factura":  venta.numero_factura,
-            "fecha":           venta.created_at.date().isoformat(),
+            "fecha":           timezone.localdate(venta.created_at).isoformat(),
             "total":           float(venta.total),
             "productos":       productos,
             "todos_devueltos": len(productos) == 0,
@@ -591,7 +591,7 @@ class CarteraView(APIView):
                 "numero_factura":  v.numero_factura,
                 "total":           float(v.total),
                 "saldo_pendiente": float(saldo),
-                "fecha":           v.created_at.isoformat(),
+                "fecha":           timezone.localtime(v.created_at).isoformat(),
                 "tienda":          v.tienda.nombre if v.tienda else "",
                 "tienda_id":       v.tienda_id,
             })
@@ -716,7 +716,7 @@ class DashboardAdminView(APIView):
                 "numero":     r["numero_factura"],
                 "tienda":     r["tienda__nombre"],
                 "monto":      float(r["total"]),
-                "created_at": r["created_at"].isoformat(),
+                "created_at": timezone.localtime(r["created_at"]).isoformat(),
             }
             for r in v_raw
         ] + [
@@ -725,7 +725,7 @@ class DashboardAdminView(APIView):
                 "numero":     f"DEV-{r['id']}",
                 "tienda":     r["tienda__nombre"],
                 "monto":      -float(r["total_devuelto"]),
-                "created_at": r["created_at"].isoformat(),
+                "created_at": timezone.localtime(r["created_at"]).isoformat(),
             }
             for r in d_raw
         ]

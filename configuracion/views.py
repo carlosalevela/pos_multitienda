@@ -259,9 +259,9 @@ class AppVersionView(APIView):
     permission_classes = [AllowAny]
 
     # Actualiza estos valores al publicar una nueva versión
-    LATEST_VERSION = "1.6.10"
-    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.10/POS_Multitienda_Setup.exe"
-    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.6.10/app-release.apk"
+    LATEST_VERSION = "1.7.0"
+    DOWNLOAD_URL   = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.7.0/POS_Multitienda_Setup.exe"
+    APK_URL        = "https://github.com/carlosalevela/pos_multitienda_front/releases/download/v1.7.0/app-release.apk"
     # Qué trae (se muestra en la ventana de actualizar). Cortas, para el cajero.
     NOTAS = [
         "La sesión ya no se cae a las 8 horas («token not valid»): se renueva sola.",

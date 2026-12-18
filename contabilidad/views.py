@@ -462,7 +462,7 @@ class ResumenMensualView(APIView):
     permission_classes = [EsAdminOSupervisor]
 
     def get(self, request):
-        now = timezone.now()
+        now = timezone.localtime()
         try:
             anio = int(request.query_params.get("anio", now.year))
         except (TypeError, ValueError):
@@ -945,7 +945,7 @@ class ResumenRangoView(APIView):
             nombre_emp = f"{emp.nombre} {emp.apellido[0]}." if emp and emp.apellido else (emp.nombre if emp else "—")
             cierres_periodo.append({
                 "id":           c.id,
-                "fecha_cierre": str(c.fecha_cierre.date()) if c.fecha_cierre else None,
+                "fecha_cierre": str(timezone.localdate(c.fecha_cierre)) if c.fecha_cierre else None,
                 "tienda":       c.tienda.nombre if c.tienda else "—",
                 "empleado":     nombre_emp,
                 "diferencia":   float(c.diferencia or 0),

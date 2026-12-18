@@ -39,6 +39,7 @@ class SesionCajaListaSerializer(serializers.ModelSerializer):
             "diferencia", "ventas_total",
             "monto_final_sistema", "saldo_inicial",
             "monto_esperado", "num_transacciones", "gastos_total",
+            "monto_final_real", "base_queda",
         ]
 
     def get_empleado_nombre(self, obj):
@@ -174,7 +175,7 @@ class SesionCajaResumenSerializer(serializers.ModelSerializer):
             "empleado", "empleado_nombre",
             "fecha_apertura", "fecha_cierre",
             "saldo_inicial",
-            "monto_final_sistema", "monto_final_real",
+            "monto_final_sistema", "monto_final_real", "base_queda",
             "diferencia", "observaciones", "estado",
             "ventas_total", "gastos_total", "num_gastos", "num_transacciones",
             "ventas_efectivo", "ventas_tarjeta", "ventas_transferencia",
@@ -505,7 +506,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
             "empleado", "empleado_nombre",
             "fecha_apertura", "fecha_cierre",
             "saldo_inicial",
-            "monto_final_sistema", "monto_final_real",
+            "monto_final_sistema", "monto_final_real", "base_queda",
             "diferencia", "observaciones", "estado",
             "ventas_total", "ventas_efectivo", "ventas_tarjeta",
             "ventas_transferencia", "ventas_mixto", "ventas_mixto_efectivo",
@@ -534,7 +535,7 @@ class SesionCajaSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             "id", "empleado", "fecha_apertura", "fecha_cierre",
-            "monto_final_sistema", "diferencia", "estado",
+            "monto_final_sistema", "diferencia", "estado", "base_queda",
         ]
 
     def validate_tienda(self, tienda):
@@ -984,5 +985,19 @@ class AbrirCajaSerializer(serializers.Serializer):
 
 
 class CerrarCajaSerializer(serializers.Serializer):
+    # Todo lo que había en el cajón: lo que se entrega + la base que se queda.
     monto_final_real = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0"))
     observaciones    = serializers.CharField(required=False, allow_blank=True)
+    # Base que se deja en el cajón para el siguiente turno (cierre nuevo).
+    # Sin ella es un cierre de los de antes: se contó todo junto.
+    base_queda       = serializers.DecimalField(
+        max_digits=12, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True,
+    )
+
+    def validate(self, data):
+        base = data.get("base_queda")
+        if base is not None and base > data["monto_final_real"]:
+            raise serializers.ValidationError(
+                {"base_queda": "La base que queda no puede ser mayor que lo que había en el cajón."}
+            )
+        return data

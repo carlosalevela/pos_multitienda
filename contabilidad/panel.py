@@ -20,6 +20,7 @@ from decimal import Decimal
 
 from django.db.models import Count, DecimalField, F, Sum, Value
 from django.db.models.functions import Coalesce, TruncDate, TruncHour, TruncMonth
+from django.utils import timezone
 
 from caja.models import MovimientoCaja, SesionCaja
 from clientes.models import AbonoSeparado, Separado
@@ -214,7 +215,7 @@ def construir_panel(request, tipo: str, fecha: date, tienda_id, hoy: date,
         if tipo == "dia" or abs(d) >= 1:
             e = s.empleado
             cierres.append({
-                "id": s.id, "fecha": str(s.fecha_cierre.date()),
+                "id": s.id, "fecha": str(timezone.localdate(s.fecha_cierre)),
                 "empleado": (f"{e.nombre} {e.apellido[:1]}.".strip() if e and e.apellido else (e.nombre if e else "—")),
                 "diferencia": _f(d),
             })
